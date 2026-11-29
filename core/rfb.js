@@ -237,7 +237,6 @@ export default class RFB extends EventTargetMixin {
         this._accumulatedWheelDeltaY = 0;
         this.mouseButtonMapper = null;
         this._mouseLastScreenIndex = -1;
-        this._sendLeftClickonNextMove = false;
 
         // Gesture state
         this._gestureLastTapTime = null;
@@ -271,7 +270,6 @@ export default class RFB extends EventTargetMixin {
             handleNativeTouch: this._handleNativeTouch.bind(this),
             handleFocusChange: this._handleFocusChange.bind(this),
             handleMouseOut: this._handleMouseOut.bind(this),
-            handleVisibilityChange: this._handleVisibilityChange.bind(this),
         };
 
         // main setup
@@ -362,7 +360,6 @@ export default class RFB extends EventTargetMixin {
         this._clipViewport = false;
         this._scaleViewport = false;
         this._resizeSession = false;
-        this._lastVisibilityState = "visible";
 
         this._showDotCursor = false;
         if (options.showDotCursor !== undefined) {
@@ -1428,7 +1425,6 @@ export default class RFB extends EventTargetMixin {
         this._canvas.addEventListener("focus", this._eventHandlers.handleFocusChange);
         window.addEventListener("focus", this._eventHandlers.handleFocusChange);
         window.addEventListener("blur", this._eventHandlers.handleFocusChange);
-        document.addEventListener("visibilitychange", this._eventHandlers.handleVisibilityChange);
 
         //User cursor moves outside of the window
         window.addEventListener("mouseover", this._eventHandlers.handleMouseOut);
@@ -1511,7 +1507,6 @@ export default class RFB extends EventTargetMixin {
         this._canvas.removeEventListener("focus", this._eventHandlers.handleFocusChange);
         window.removeEventListener('resize', this._eventHandlers.windowResize);
         window.removeEventListener('focus', this._eventHandlers.handleFocusChange);
-        document.removeEventListener('visibilitychange', this._eventHandlers.handleVisibilityChange);
 
         this._keyboard.ungrab();
         this._gestures.detach();
@@ -1541,7 +1536,6 @@ export default class RFB extends EventTargetMixin {
         this._display.dispose();
         clearTimeout(this._resizeTimeout);
         clearTimeout(this._mouseMoveTimer);
-        window.localStorage.removeItem('lastWindow')
         Log.Debug("<< RFB.disconnect");
     }
 
@@ -1560,35 +1554,9 @@ export default class RFB extends EventTargetMixin {
     _handleFocusChange(event) {
         this._resendClipboardNextUserDrivenEvent = true;
         if (event.type == 'focus' && event.currentTarget instanceof Window) {
-
-            if (this._lastVisibilityState === 'visible') {
-                const lastWindow = window.localStorage.getItem('lastWindow')
-                Log.Debug("Window focused while user switched between windows.");
-                // added for multi-montiors
-                // as user moves from window to window, focus change loses a click, this marks the next mouse
-                // move to simulate a left click. We wait for the next mouse move because we need accurate x,y coords
-                if (lastWindow != event.currentTarget.name) {
-                    this._sendLeftClickonNextMove = true;
-                    window.localStorage.setItem('lastWindow', event.currentTarget.name)
-                }
-            } else {
-                Log.Debug("Window focused while user switched between tabs.");
-            }
-
-            if (this._keyboard.enableIME && this.focusOnClick && !this._viewOnly && (WebUtil.isInsideKasmVDI() || !this.isLocalEditableFocused()))
+            if (this._keyboard.enableIME && this.focusOnClick && !this._viewOnly && (WebUtil.isInsideKasmVDI() || !this.isLocalEditableFocused())) {
                 this.focus();
-        }
-
-        if (document.visibilityState === "visible" && this._lastVisibilityState === "hidden") {
-            Log.Debug("Window is now visible.");
-            this._lastVisibilityState = document.visibilityState;
-        }
-    }
-
-    _handleVisibilityChange(event) {
-        if (document.visibilityState === "hidden") {
-            this._lastVisibilityState = document.visibilityState;
-            Log.Debug("Window is not visible.")
+            }
         }
     }
 
@@ -1985,15 +1953,6 @@ export default class RFB extends EventTargetMixin {
                     }
                     RFB.messages.pointerEventClamped(this._sock, this._mousePos.x, this._mousePos.y, this._mouseButtonMask);
 
-                    //simulate a left click
-                    if (event.data.args[3]) {
-                        this._mouseButtonMask |= 0x1;
-                        RFB.messages.pointerEventClamped(this._sock, this._mousePos.x, this._mousePos.y, this._mouseButtonMask);
-                        this._mouseButtonMask &= ~0x1;
-                        RFB.messages.pointerEventClamped(this._sock, this._mousePos.x, this._mousePos.y, this._mouseButtonMask);
-                        Log.Debug('Simulated Left Click on secondary display.');
-                    }
-
                     this._setLastActive();
                     break;
                 case 'mousedown':
@@ -2330,8 +2289,7 @@ export default class RFB extends EventTargetMixin {
                 } else if (this._isPrimaryDisplay) {
                     this._handleMouseMove(pos.x, pos.y, (ev.buttons > 0));
                 } else {
-                    this._proxyRFBMessage('mousemove', [ pos.x, pos.y, (ev.buttons > 0), this._sendLeftClickonNextMove ]);
-                    this._sendLeftClickonNextMove = false;
+                    this._proxyRFBMessage('mousemove', [ pos.x, pos.y, (ev.buttons > 0) ]);
                 }
                 break;
             default:
@@ -2384,9 +2342,6 @@ export default class RFB extends EventTargetMixin {
         }
 
         this._sendMouse(x, y, this._mouseButtonMask);
-
-        //marked true on canvas going into focus
-        this._sendLeftClickonNextMove = false;
     }
 
     _handleMouseMove(x, y, down, simulated=false) {
@@ -2429,14 +2384,6 @@ export default class RFB extends EventTargetMixin {
                     this._handleDelayedMouseMove();
                 }, MOUSE_MOVE_DELAY - timeSinceLastMove);
             }
-        }
-
-        //Simulate a left click on focus change
-        //this was added to aid multi-display, not requiring two clicks when switching between displays
-        if (this._sendLeftClickonNextMove && this._display.screens.length > 1) {
-            this._sendLeftClickonNextMove = false;
-            this._handleMouseButton(this._mousePos.x, this._mousePos.y, true, 0x1);
-            this._handleMouseButton(this._mousePos.x, this._mousePos.y, false, 0x1);
         }
     }
 
@@ -2731,9 +2678,8 @@ export default class RFB extends EventTargetMixin {
             this._handleMouseMove(elementX, elementY, false, true);
             this._cursor.move(ev.detail.clientX, ev.detail.clientY);
         } else {
-            this._proxyRFBMessage('mousemove', [ elementX, elementY, true, false ]);
+            this._proxyRFBMessage('mousemove', [ elementX, elementY, true ]);
             this._cursor.move(ev.detail.clientX, ev.detail.clientY);
-
         }
     }
 

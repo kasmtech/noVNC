@@ -12,6 +12,7 @@ import {
     validateDesktopLayout,
 } from '../core/util/multi-monitor.js';
 import UI from '../app/ui.js';
+import { SecondaryPresenceTracker } from '../app/secondary-presence.js';
 import ScreenUI from '../app/ui_screen.js';
 import FakeWebSocket from './fake.websocket.js';
 
@@ -277,27 +278,13 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
         }
         clearTimeout(UI._pendingAutoconnectTimer);
         UI._pendingAutoconnectTimer = null;
-        if (UI._pendingSecondaryCloseTimers) {
-            for (const t of UI._pendingSecondaryCloseTimers.values()) {
-                clearTimeout(t);
-            }
-            UI._pendingSecondaryCloseTimers.clear();
-        }
-        if (UI._reloadingSecondaries) {
-            for (const t of UI._reloadingSecondaries.values()) {
-                clearTimeout(t);
-            }
-            UI._reloadingSecondaries.clear();
+        if (UI._presenceInstance) {
+            UI._presenceInstance.dispose();
+            UI._presenceInstance = null;
         }
         UI._saveBlockedDesiredSecondaries(null);
         UI._pendingManualRestoreHint = false;
         ScreenUI._cachedSessionScope = null;
-        if (UI._foreignSecondaryWindows) {
-            UI._foreignSecondaryWindows.clear();
-        }
-        if (UI._foreignPrimaryIds) {
-            UI._foreignPrimaryIds.clear();
-        }
         UI.rfb = undefined;
         UI.monitors = [];
         UI.sortedMonitors = [];
@@ -325,13 +312,6 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
         ScreenUI._terminatingFromPrimary = false;
         UI.rfb = undefined;
         UI.connected = false;
-        UI._probedSecondaries = new Map();
-        UI._unloadingPrimary = false;
-        if (UI._discoveryChannel) {
-            try { UI._discoveryChannel.close(); } catch (e) { /* ignore channel close */ }
-            UI._discoveryChannel = null;
-        }
-        UI._discoveryChannelCtor = null;
         if (container && container.parentNode) {
             container.parentNode.removeChild(container);
         }
@@ -1843,9 +1823,9 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             });
 
             // Simulate ScreenUI already having replied to probe_secondaries when UI loads
-            UI._initDiscoveryChannel();
-            UI._probeOpenSecondaries();
-            expect(UI._probedSecondaries.has('open-sec-1')).to.equal(true);
+            UI._presence.init();
+            UI._presence.probe();
+            expect(UI._presence.hasProbed('open-sec-1')).to.equal(true);
 
             // Connect via Monitor 1 Connect click: must NOT open a duplicate window, must wait & reattach existing ScreenUI!
             // Restore Primary URL cleanly just for UI._getConnectionID while ScreenUI keeps ?windowId=open-sec-1 during reattach
@@ -1918,7 +1898,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             ScreenUI._cachedWindowId = null;
 
             // 2. Work (2 -> 1 transition): single physical monitor (isExtended = false), no open secondary
-            UI._probedSecondaries.clear();
+            UI._presence.clearProbed();
             UI.displayWindows = new Map([['primary', 'primary']]);
             if (window.screen) {
                 overrideProp(window.screen, 'isExtended', false);
@@ -1955,7 +1935,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             }
             openCalls = [];
             UI.displayWindows = new Map([['primary', 'primary']]);
-            UI._probedSecondaries.clear();
+            UI._presence.clearProbed();
             UI.savedMonitorLayout.clear();
             UI.connect({ type: 'click' });
             const pHome = UI.rfb;
@@ -1984,7 +1964,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             expect(UI._loadDesiredSecondaries().count).to.equal(0);
             openCalls = [];
             UI.displayWindows = new Map([['primary', 'primary']]);
-            UI._probedSecondaries.clear();
+            UI._presence.clearProbed();
             UI.connect({ type: 'click' });
             rfbs.push(UI.rfb);
             expect(UI.rfb).to.not.equal(pHome);
@@ -2292,10 +2272,10 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
         expect(keyA).to.not.equal(keyB);
         UI.forceSetting('path', 'sessionA', false);
 
-        // 2. Two primary tabs do NOT ping-pong or pollute _probedSecondaries / windowTargetBounds when secondary is owned by Primary 2
+        // 2. Two primary tabs do NOT ping-pong or pollute probed secondaries / windowTargetBounds when secondary is owned by Primary 2
         const primary1 = makePrimaryRFB(1920, 1080);
         UI.rfb = primary1;
-        UI._initDiscoveryChannel();
+        UI._presence.init();
         const rebroadcastSpy = sinon.spy(primary1, 'rebroadcastPrimaryConnected');
         const ch = new BroadcastChannel(primary1.connectionID);
         ch.postMessage({
@@ -2306,7 +2286,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             targetBounds: { left: 1920, top: 0, width: 1280, height: 720 },
         });
         expect(rebroadcastSpy.calledOnce).to.equal(false);
-        expect(UI._probedSecondaries.has('win-on-p2')).to.equal(false);
+        expect(UI._presence.hasProbed('win-on-p2')).to.equal(false);
         expect(UI.windowTargetBounds.has('win-on-p2')).to.equal(false);
         rebroadcastSpy.restore();
 
@@ -2472,7 +2452,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
 
         // 5. Full Secondary F5 reload flow (secondaryclosed + unregister before reload): layout preserved and restored on re-register
         UI.rfb = primary;
-        UI._initDiscoveryChannel();
+        UI._presence.init();
         primary.addEventListener('screenregistered', UI.screenRegistered);
         const reloadedPopup = { closed: false };
         UI.displayWindows = new Map([['primary', 'primary'], ['win-f5', reloadedPopup]]);
@@ -2678,9 +2658,9 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
         ScreenUI.screenID = null;
         primary1.disconnect();
 
-        // 2. Async probe_secondaries: secondary_alive arriving BEFORE primary_active gets purged from _probedSecondaries & windowTargetBounds
+        // 2. Async probe_secondaries: secondary_alive arriving BEFORE primary_active gets purged from probed secondaries & windowTargetBounds
         UI.rfb = undefined;
-        UI._initDiscoveryChannel();
+        UI._presence.init();
         const spyCh = new BroadcastChannel(primary1.connectionID);
         spyCh.postMessage({
             eventType: 'secondary_alive',
@@ -2689,7 +2669,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             primaryScreenID: 'foreign-primary-1',
             targetBounds: { left: 1920, top: 0, width: 1280, height: 720 },
         });
-        expect(UI._probedSecondaries.has('win-foreign')).to.equal(true);
+        expect(UI._presence.hasProbed('win-foreign')).to.equal(true);
         expect(UI.windowTargetBounds.has('win-foreign')).to.equal(true);
         spyCh.postMessage({
             eventType: 'primary_active',
@@ -2697,16 +2677,16 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             primaryScreenID: 'foreign-primary-1',
             windowIds: ['win-foreign'],
         });
-        expect(UI._probedSecondaries.has('win-foreign')).to.equal(false);
+        expect(UI._presence.hasProbed('win-foreign')).to.equal(false);
         expect(UI.windowTargetBounds.has('win-foreign')).to.equal(false);
-        expect(UI._foreignPrimaryIds.has('foreign-primary-1')).to.equal(true);
+        expect(UI._presence.hasForeignPrimary('foreign-primary-1')).to.equal(true);
         // primary_inactive releases foreign records once that tab disconnects
         spyCh.postMessage({
             eventType: 'primary_inactive',
             instanceId: 'other-tab-id',
             primaryScreenID: 'foreign-primary-1',
         });
-        expect(UI._foreignPrimaryIds.has('foreign-primary-1')).to.equal(false);
+        expect(UI._presence.hasForeignPrimary('foreign-primary-1')).to.equal(false);
         spyCh.close();
 
         // 3. Session scoping via sessionScope isolates sessionA vs sessionB on same origin
@@ -2773,7 +2753,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
 
         // 5. Real F5 order: register arrives BEFORE secondary_alive, plus >150ms unreferenced reload grace (600ms)
         UI.rfb = priReconn;
-        UI._initDiscoveryChannel();
+        UI._presence.init();
         const unrefCh = new BroadcastChannel(priReconn.connectionID);
         UI.displayWindows = new Map([['primary', 'primary']]);
         UI.savedMonitorLayout = new Map([['primary', { x: 1280, y: 0 }], ['win-unref', { x: 0, y: 0 }]]);
@@ -2787,8 +2767,8 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
         setTestSearch('');
         expect(priReconn._display.screens[0].x).to.equal(1280);
         expect(priReconn._display.screens[1].x).to.equal(0);
-        expect(UI._pendingSecondaryCloseTimers.has('win-unref')).to.equal(false);
-        expect(UI._reloadingSecondaries.has('win-unref')).to.equal(false);
+        expect(UI._presence.isPendingOrReloading('win-unref')).to.equal(false);
+        expect(UI._presence.hasPendingTransitions()).to.equal(false);
         unrefCh.close();
         secUnref.disconnect(true);
 
@@ -2799,5 +2779,125 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
         kv2.resetScreensFrom(1);
         expect(kv2._timestampMap.has(1)).to.equal(true);
         expect(kv2._timestampMap.has(2)).to.equal(false);
+    });
+
+    it('should encapsulate discovery, foreign-primary filtering, and reload-vs-close grace timers in SecondaryPresenceTracker', function () {
+        const displayWindows = new Map([['primary', 'primary']]);
+        const registeredWindows = new Map([['primary', 'primary']]);
+        const targetBoundsMap = new Map();
+        const savedLayouts = new Set();
+        const closedCalls = [];
+        let pruneCalls = 0;
+
+        const rfb = makePrimaryRFB(1920, 1080);
+        rfb._rfbConnectionState = 'connected';
+        const connId = rfb.connectionID;
+
+        const tracker = new SecondaryPresenceTracker({
+            getConnectionID: () => connId,
+            getSessionScope: () => 'host:8443/app',
+            isSafeWindowKey: key => typeof key === 'string' && key.length > 0 && key !== '__proto__',
+            getState: () => ({
+                rfb,
+                displayWindows,
+                registeredWindows,
+                hasSavedLayout: winId => savedLayouts.has(winId),
+            }),
+            setTargetBounds: (winId, bounds) => targetBoundsMap.set(winId, bounds),
+            deleteTargetBounds: winId => targetBoundsMap.delete(winId),
+            onWindowClosed: (winId) => {
+                displayWindows.delete(winId);
+                targetBoundsMap.delete(winId);
+                closedCalls.push(winId);
+            },
+            onPruneNeeded: () => {
+                pruneCalls++;
+            },
+        });
+
+        const peerCh = new BroadcastChannel(connId);
+        try {
+            tracker.init();
+
+            // 1. Session scope filtering ignores mismatched scopes
+            peerCh.postMessage({
+                eventType: 'secondary_alive',
+                windowId: 'win-other-scope',
+                screenID: 'sec-other-scope',
+                sessionScope: 'host:8443/other',
+            });
+            expect(tracker.hasProbed('win-other-scope')).to.equal(false);
+
+            // 2. Foreign primary tracking isolates other-tab secondaries and survives probe(false)
+            peerCh.postMessage({
+                eventType: 'primary_active',
+                instanceId: 'foreign-inst',
+                primaryScreenID: 'foreign-primary',
+                sessionScope: 'host:8443/app',
+                windowIds: ['win-foreign'],
+            });
+            expect(tracker.hasForeignPrimary('foreign-primary')).to.equal(true);
+            tracker.probe(false);
+            expect(tracker.hasForeignPrimary('foreign-primary')).to.equal(true);
+            peerCh.postMessage({
+                eventType: 'secondary_alive',
+                windowId: 'win-foreign',
+                screenID: 'sec-foreign',
+                primaryScreenID: 'foreign-primary',
+                sessionScope: 'host:8443/app',
+                targetBounds: { left: 1920, top: 0, width: 800, height: 600 },
+            });
+            expect(tracker.hasProbed('win-foreign')).to.equal(false);
+            expect(targetBoundsMap.has('win-foreign')).to.equal(false);
+
+            // 3. Referenced open window across slow reload: 150ms close grace -> 2000ms reload guard, cancelled by markRegistered
+            displayWindows.set('win-open-reload', { closed: false });
+            peerCh.postMessage({ eventType: 'secondaryclosed', windowId: 'win-open-reload' });
+            clock.tick(150);
+            expect(closedCalls).to.deep.equal([]);
+            expect(tracker.isPendingOrReloading('win-open-reload')).to.equal(true);
+            clock.tick(1999);
+            expect(pruneCalls).to.equal(0);
+            tracker.markRegistered('win-open-reload');
+            expect(tracker.isPendingOrReloading('win-open-reload')).to.equal(false);
+            clock.tick(500);
+            expect(pruneCalls).to.equal(0);
+
+            // 4. secondary_alive canceling pending close arms 1500ms alive-reload guard that triggers onPruneNeeded if never registered
+            peerCh.postMessage({ eventType: 'secondaryclosed', windowId: 'win-alive-timeout' });
+            clock.tick(50);
+            peerCh.postMessage({
+                eventType: 'secondary_alive',
+                windowId: 'win-alive-timeout',
+                screenID: 'sec-alive-timeout',
+                primaryScreenID: rfb._display.screenID,
+                targetBounds: { left: 1920, top: 0, width: 1024, height: 768 },
+            });
+            expect(tracker.isPendingOrReloading('win-alive-timeout')).to.equal(true);
+            expect(targetBoundsMap.get('win-alive-timeout')).to.deep.equal({ left: 1920, top: 0, width: 1024, height: 768 });
+            clock.tick(1500);
+            expect(pruneCalls).to.equal(1);
+            expect(tracker.isPendingOrReloading('win-alive-timeout')).to.equal(false);
+
+            // 5. Unreferenced window uses 600ms grace before invoking onWindowClosed
+            peerCh.postMessage({ eventType: 'secondaryclosed', windowId: 'win-unref-close' });
+            clock.tick(599);
+            expect(closedCalls).to.deep.equal([]);
+            clock.tick(1);
+            expect(closedCalls).to.deep.equal(['win-unref-close']);
+
+            // 6. dispose() cancels active close/reload timers and clears tracked state
+            peerCh.postMessage({ eventType: 'secondaryclosed', windowId: 'win-dispose' });
+            expect(tracker.hasPendingTransitions()).to.equal(true);
+            tracker.dispose();
+            expect(tracker.hasPendingTransitions()).to.equal(false);
+            expect(tracker.probedCount).to.equal(0);
+            expect(tracker.hasForeignPrimary('foreign-primary')).to.equal(false);
+            clock.tick(5000);
+            expect(closedCalls).to.deep.equal(['win-unref-close']);
+        } finally {
+            tracker.dispose();
+            peerCh.close();
+        }
     });
 });

@@ -455,6 +455,12 @@ export default class WebRTCController {
             this._storeWebRTCIceServers(payload);
             return;
         }
+        if (!this._rfb._isPrimaryDisplay) {
+            const localScreenId = this._localWebRTCScreenId();
+            if (localScreenId < 1 || screenId !== localScreenId) {
+                return;
+            }
+        }
         this._routeWebRTCSignal(kind, screenId, payload,
             (sid) => this._makeRelaySignaling(sid));
     }

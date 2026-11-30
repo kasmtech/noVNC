@@ -21,6 +21,9 @@ self.onconnect = function (e) {
     port.start();
 
     port.onmessage = function (ev) {
+        if (!ev || !ev.data || typeof ev.data !== 'object') {
+            return;
+        }
         const {type, screenIndex, screenID} = ev.data;
         if (type === 'cleanup') {
             if (screenID && typeof screenIndex === 'number') {
@@ -31,15 +34,25 @@ self.onconnect = function (e) {
                         rooms.delete(key);
                     }
                 }
+            } else if (typeof screenIndex === 'number') {
+                rooms.delete(screenIndex);
+            } else {
+                for (const [key, room] of Array.from(rooms.entries())) {
+                    if (room.primaryPort === port || room.secondaryPort === port) {
+                        rooms.delete(key);
+                    }
+                }
             }
             return;
         }
-        if (typeof screenIndex !== 'number')
+        if (typeof screenIndex !== 'number') {
             return;
+        }
 
         const roomKey = screenID ? `${screenID}:${screenIndex}` : screenIndex;
-        if (!rooms.has(roomKey))
+        if (!rooms.has(roomKey)) {
             rooms.set(roomKey, {});
+        }
 
         const room = rooms.get(roomKey);
 
@@ -54,7 +67,7 @@ self.onconnect = function (e) {
         if (room.primaryPort && room.secondaryPort) {
             const {port1, port2} = new MessageChannel();
             room.primaryPort.postMessage({type: 'port', screenIndex, screenID, port: port1}, [port1]);
-            room.secondaryPort.postMessage({type: 'port', screenID, port: port2}, [port2]);
+            room.secondaryPort.postMessage({type: 'port', screenIndex, screenID, port: port2}, [port2]);
             rooms.delete(roomKey);
         }
     };

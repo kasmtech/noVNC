@@ -4,6 +4,7 @@ import { isTouchDevice, isSafari, hasScrollbarGutter, dragThreshold, supportsBin
     from '../core/util/browser.js';
 import { MouseButtonMapper, XVNC_BUTTONS } from "../core/mousebuttonmapper.js";
 import * as Log from '../core/util/logging.js';
+import { deriveConnectionID, normalizeWaylandRect } from '../core/util/multi-monitor.js';
 import {showNotification} from "../core/util/notifications";
 
 const UI = {
@@ -20,18 +21,14 @@ const UI = {
     _cachedWindowId: null,
     autoReattach: false,
     lastPrimaryScreenID: null,
+    _pendingPrimaryScreenID: null,
+    _registrationConfirmed: false,
     _terminatingFromPrimary: false,
     draggingTab: false,
 
     _getConnectionID() {
-        try {
-            const href = (typeof window !== 'undefined' && window.location && window.location.href) ? window.location.href : '';
-            const base = href.split('?')[0];
-            const match = base.match(/^(.+)(\/)/);
-            return match ? match[0] : base;
-        } catch (e) {
-            return '';
-        }
+        const href = (typeof window !== 'undefined' && window.location && window.location.href) ? window.location.href : '';
+        return deriveConnectionID(href);
     },
 
     _getWindowId() {
@@ -51,23 +48,11 @@ const UI = {
         if (typeof window === 'undefined' || window.localStorage.getItem('autoPlacement') !== null) {
             return null;
         }
-        let rawLeft = typeof window.screenLeft === 'number' ? window.screenLeft : window.screenX;
-        let rawTop = typeof window.screenTop === 'number' ? window.screenTop : window.screenY;
+        const rawLeft = typeof window.screenLeft === 'number' ? window.screenLeft : window.screenX;
+        const rawTop = typeof window.screenTop === 'number' ? window.screenTop : window.screenY;
         const rawWidth = window.outerWidth || window.innerWidth || 0;
         const rawHeight = window.outerHeight || window.innerHeight || 0;
-        if (window.screen && Number.isFinite(rawLeft) && Number.isFinite(rawTop) && rawWidth > 0 && rawHeight > 0) {
-            const scrLeft = window.screen.left ?? window.screen.availLeft ?? 0;
-            const scrTop = window.screen.top ?? window.screen.availTop ?? 0;
-            const scrRight = scrLeft + (window.screen.width || window.screen.availWidth || 0);
-            const scrBottom = scrTop + (window.screen.height || window.screen.availHeight || 0);
-            if (scrRight > scrLeft && scrBottom > scrTop &&
-                (rawLeft + rawWidth <= scrLeft || rawLeft >= scrRight ||
-                 rawTop + rawHeight <= scrTop || rawTop >= scrBottom)) {
-                rawLeft = (window.screen.availLeft ?? scrLeft) + rawLeft;
-                rawTop = (window.screen.availTop ?? scrTop) + rawTop;
-            }
-        }
-        return { left: rawLeft, top: rawTop, width: rawWidth, height: rawHeight };
+        return normalizeWaylandRect(rawLeft, rawTop, rawWidth, rawHeight, window.screen);
     },
 
     _initControlChannel() {
@@ -109,6 +94,7 @@ const UI = {
                 eventType: 'secondary_alive',
                 windowId,
                 screenID: UI.screenID || (UI.screen && UI.screen.screenID) || null,
+                primaryScreenID: UI.lastPrimaryScreenID || UI._pendingPrimaryScreenID || null,
                 targetBounds: UI._readWindowBounds(),
             });
         } catch (e) {}
@@ -128,8 +114,12 @@ const UI = {
             }
         } catch (e) {}
         UI._terminatingFromPrimary = false;
-        window.addEventListener("beforeunload", (e) => {
-            // Clean up secondary display connection before window closes
+        let didUnloadCleanup = false;
+        const cleanupSecondaryOnUnload = () => {
+            if (didUnloadCleanup) {
+                return;
+            }
+            didUnloadCleanup = true;
             const windowId = UI._getWindowId();
 
             if (!UI._terminatingFromPrimary) {
@@ -152,6 +142,16 @@ const UI = {
                 UI.controlChannel.close();
                 UI.controlChannel = null;
                 UI._controlChannelCtor = null;
+            }
+        };
+        window.addEventListener("pagehide", cleanupSecondaryOnUnload);
+        window.addEventListener("unload", cleanupSecondaryOnUnload);
+        window.addEventListener("pageshow", () => {
+            didUnloadCleanup = false;
+            UI._terminatingFromPrimary = false;
+            UI._initControlChannel();
+            if (UI.autoReattach || UI.rfb) {
+                UI._postSecondaryAlive();
             }
         });
 
@@ -263,8 +263,13 @@ const UI = {
     },
 
     connect(reattach = false) {
-        const isReattach = (reattach === true) || !!(UI.screen && UI.screen.screenID);
+        const explicitReattach = (reattach === true);
+        if (UI.rfb && !explicitReattach) {
+            return;
+        }
+        const isReattach = explicitReattach || !!(UI.screen && UI.screen.screenID);
         UI.autoReattach = true;
+        UI._registrationConfirmed = false;
         try {
             if (window.sessionStorage) {
                 window.sessionStorage.setItem('kasmvnc_secondary_authed', '1');
@@ -276,55 +281,60 @@ const UI = {
             try {
                 const params = new URLSearchParams(window.location.search);
                 const hasAutoConnect = params.has('autoConnect');
-                const hasTargetCoords = params.has('targetLeft') && params.has('targetTop');
+                const rawLeftStr = params.get('targetLeft');
+                const rawTopStr = params.get('targetTop');
+                const hasTargetCoords = rawLeftStr !== null && rawLeftStr.trim() !== '' &&
+                    rawTopStr !== null && rawTopStr.trim() !== '';
                 if (hasAutoConnect) {
                     params.delete('autoConnect');
                 }
-                if (hasTargetCoords) {
-                    const tLeft = Number(params.get('targetLeft'));
-                    const tTop = Number(params.get('targetTop'));
-                    const tWidth = Number(params.get('targetWidth'));
-                    const tHeight = Number(params.get('targetHeight'));
+                if (params.has('targetLeft') || params.has('targetTop') ||
+                    params.has('targetWidth') || params.has('targetHeight')) {
+                    const tLeft = Number(rawLeftStr);
+                    const tTop = Number(rawTopStr);
+                    const rawWStr = params.get('targetWidth');
+                    const rawHStr = params.get('targetHeight');
+                    const tWidth = (rawWStr !== null && rawWStr.trim() !== '') ? Number(rawWStr) : NaN;
+                    const tHeight = (rawHStr !== null && rawHStr.trim() !== '') ? Number(rawHStr) : NaN;
                     params.delete('targetLeft');
                     params.delete('targetTop');
                     params.delete('targetWidth');
                     params.delete('targetHeight');
-                    if (Number.isFinite(tLeft) && Number.isFinite(tTop)) {
+                    if (hasTargetCoords && Number.isFinite(tLeft) && Number.isFinite(tTop)) {
+                        const clampedW = Number.isFinite(tWidth) && tWidth > 0 ? Math.min(8192, Math.max(320, Math.round(tWidth))) : 0;
+                        const clampedH = Number.isFinite(tHeight) && tHeight > 0 ? Math.min(8192, Math.max(240, Math.round(tHeight))) : 0;
                         parsedTarget = {
-                            left: tLeft,
-                            top: tTop,
-                            width: Number.isFinite(tWidth) && tWidth > 0 ? tWidth : 0,
-                            height: Number.isFinite(tHeight) && tHeight > 0 ? tHeight : 0,
+                            left: Math.round(tLeft),
+                            top: Math.round(tTop),
+                            width: clampedW,
+                            height: clampedH,
                             didMove: false
                         };
-                        let curL = (typeof window.screenLeft === 'number') ? window.screenLeft : window.screenX;
-                        let curT = (typeof window.screenTop === 'number') ? window.screenTop : window.screenY;
+                        const rawCurL = (typeof window.screenLeft === 'number') ? window.screenLeft : window.screenX;
+                        const rawCurT = (typeof window.screenTop === 'number') ? window.screenTop : window.screenY;
                         const curW = window.outerWidth || window.innerWidth || 0;
                         const curH = window.outerHeight || window.innerHeight || 0;
-                        if (window.screen && Number.isFinite(curL) && Number.isFinite(curT) && curW > 0 && curH > 0) {
-                            const sLeft = window.screen.left ?? window.screen.availLeft ?? 0;
-                            const sTop = window.screen.top ?? window.screen.availTop ?? 0;
-                            const sRight = sLeft + (window.screen.width || window.screen.availWidth || 0);
-                            const sBottom = sTop + (window.screen.height || window.screen.availHeight || 0);
-                            if (sRight > sLeft && sBottom > sTop &&
-                                (curL + curW <= sLeft || curL >= sRight || curT + curH <= sTop || curT >= sBottom)) {
-                                curL = (window.screen.availLeft ?? sLeft) + curL;
-                                curT = (window.screen.availTop ?? sTop) + curT;
-                            }
-                        }
-                        if (!Number.isFinite(curL) || Math.abs(curL - tLeft) > 80 || Math.abs(curT - tTop) > 80) {
-                            window.moveTo(tLeft, tTop);
-                            if (parsedTarget.width > 0 && parsedTarget.height > 0) {
-                                window.resizeTo(parsedTarget.width, parsedTarget.height);
-                            }
+                        const normCur = normalizeWaylandRect(rawCurL, rawCurT, curW, curH, window.screen);
+                        const curL = normCur ? normCur.left : rawCurL;
+                        const curT = normCur ? normCur.top : rawCurT;
+                        const needsMove = !Number.isFinite(curL) || !Number.isFinite(curT) ||
+                            Math.abs(curL - parsedTarget.left) > 80 || Math.abs(curT - parsedTarget.top) > 80;
+                        const needsResize = parsedTarget.width > 0 && parsedTarget.height > 0 &&
+                            (Math.abs(curW - parsedTarget.width) > 40 || Math.abs(curH - parsedTarget.height) > 40);
+                        if (needsMove) {
+                            window.moveTo(parsedTarget.left, parsedTarget.top);
                             parsedTarget.didMove = true;
+                        }
+                        if ((needsMove || needsResize) && parsedTarget.width > 0 && parsedTarget.height > 0) {
+                            window.resizeTo(parsedTarget.width, parsedTarget.height);
                         }
                     }
                 }
                 if ((hasAutoConnect || hasTargetCoords) &&
                     window.history && typeof window.history.replaceState === 'function') {
                     const qs = params.toString();
-                    const cleanUrl = window.location.pathname + (qs ? `?${qs}` : '') + (window.location.hash || '');
+                    const safePathname = String(window.location.pathname || '/').replace(/^\/+/, '/');
+                    const cleanUrl = safePathname + (qs ? `?${qs}` : '') + (window.location.hash || '');
                     window.history.replaceState(null, '', cleanUrl);
                 }
             } catch (e) {
@@ -335,21 +345,13 @@ const UI = {
         let details = null
         const initialAutoPlacementValue = window.localStorage.getItem('autoPlacement')
         if (initialAutoPlacementValue === null) {
-            let repLeft = (typeof window.screenLeft === 'number') ? window.screenLeft : window.screenX;
-            let repTop = (typeof window.screenTop === 'number') ? window.screenTop : window.screenY;
+            const rawRepL = (typeof window.screenLeft === 'number') ? window.screenLeft : window.screenX;
+            const rawRepT = (typeof window.screenTop === 'number') ? window.screenTop : window.screenY;
             let repWidth = window.outerWidth || window.innerWidth || 0;
             let repHeight = window.outerHeight || window.innerHeight || 0;
-            if (window.screen && Number.isFinite(repLeft) && Number.isFinite(repTop) && repWidth > 0 && repHeight > 0) {
-                const sLeft = window.screen.left ?? window.screen.availLeft ?? 0;
-                const sTop = window.screen.top ?? window.screen.availTop ?? 0;
-                const sRight = sLeft + (window.screen.width || window.screen.availWidth || 0);
-                const sBottom = sTop + (window.screen.height || window.screen.availHeight || 0);
-                if (sRight > sLeft && sBottom > sTop &&
-                    (repLeft + repWidth <= sLeft || repLeft >= sRight || repTop + repHeight <= sTop || repTop >= sBottom)) {
-                    repLeft = (window.screen.availLeft ?? sLeft) + repLeft;
-                    repTop = (window.screen.availTop ?? sTop) + repTop;
-                }
-            }
+            const normRep = normalizeWaylandRect(rawRepL, rawRepT, repWidth, repHeight, window.screen);
+            let repLeft = normRep ? normRep.left : rawRepL;
+            let repTop = normRep ? normRep.top : rawRepT;
             if (parsedTarget && 'getScreenDetails' in window && window.screen && window.screen.isExtended &&
                 (!Number.isFinite(repLeft) || !Number.isFinite(repTop) || parsedTarget.didMove ||
                  (repLeft === 0 && repTop === 0 && (parsedTarget.left !== 0 || parsedTarget.top !== 0)))) {
@@ -462,6 +464,9 @@ const UI = {
                 break;
             case 'terminate':
                 UI._terminatingFromPrimary = true;
+                if (!UI.rfb) {
+                    try { window.close(); } catch (e) {}
+                }
                 break;
             case 'probe_secondaries':
                 if (UI.autoReattach || UI.rfb || (UI._getWindowId() && window.localStorage.getItem('autoPlacement') === null)) {
@@ -469,22 +474,25 @@ const UI = {
                 }
                 break;
             case 'screenRegistrationConfirmed':
-                if (UI.rfb && UI.rfb._display && event.data.args &&
+                if (UI.rfb && UI.rfb._display && Array.isArray(event.data.args) &&
                     event.data.args[0] === UI.rfb._display.screenID) {
                     UI.lastPrimaryScreenID = event.data.screenID || null;
+                    UI._pendingPrimaryScreenID = null;
+                    UI._registrationConfirmed = true;
                 }
                 break;
             case 'primaryconnected':
                 if (UI.autoReattach || (UI._getWindowId() && window.localStorage.getItem('autoPlacement') === null)) {
+                    const incomingPrimaryId = event.data.screenID || null;
                     if (UI.rfb) {
-                        if (!UI.lastPrimaryScreenID ||
-                            (event.data.screenID && UI.lastPrimaryScreenID !== event.data.screenID)) {
-                            UI.disconnect(false);
-                        } else {
+                        const activePrimaryId = UI.lastPrimaryScreenID || UI._pendingPrimaryScreenID;
+                        if (activePrimaryId && incomingPrimaryId && activePrimaryId === incomingPrimaryId) {
                             break;
                         }
+                        UI.disconnect(UI._registrationConfirmed);
                     }
-                    UI.lastPrimaryScreenID = event.data.screenID || null;
+                    UI._pendingPrimaryScreenID = incomingPrimaryId;
+                    UI.lastPrimaryScreenID = incomingPrimaryId;
                     UI.reattach();
                 }
                 break;
@@ -625,6 +633,8 @@ const UI = {
         }
         UI.connected = false;
         UI.lastPrimaryScreenID = null;
+        UI._pendingPrimaryScreenID = null;
+        UI._registrationConfirmed = false;
     },
 
     connectFinished(e) {

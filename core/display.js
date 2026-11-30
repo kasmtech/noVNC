@@ -170,9 +170,11 @@ export default class Display {
             containerHeight: this._target.parentNode.offsetHeight,
             containerWidth: this._target.parentNode.offsetWidth,
             channel: null,
+            serverScreenId: null,
             x2: 0,
             y2: 0
         }];
+        this._disposed = false;
         this._threading = true;
         this._primaryChannel = null;
         this._portRelayWorker = null;      // SharedWorker instance (primary only)
@@ -358,19 +360,23 @@ export default class Display {
             if (this._screens[i].pixelRatio > 2) { targetDevicePixelRatio = 2; }
             let scaledWidth = (width * this._screens[i].pixelRatio) * (1 / targetDevicePixelRatio);
             let scaleRatio = scaledWidth / width;
-            width = width * scaleRatio;
-            height = height * scaleRatio;
+            width = Math.floor(width * scaleRatio);
+            height = Math.floor(height * scaleRatio);
             scale = 1 / scaleRatio;
             Log.Info('Small device with hDPI screen detected, auto scaling at ' + scaleRatio + ' to ' + width + 'x' + height);
         }
 
-        let clientServerRatioH = this._screens[i].containerHeight / height;
-        let clientServerRatioW = this._screens[i].containerWidth / width;
+        const safeW = width > 0 ? width : 0;
+        const safeH = height > 0 ? height : 0;
+        let clientServerRatioH = (safeH > 0 && this._screens[i].containerHeight > 0)
+            ? (this._screens[i].containerHeight / safeH) : 1;
+        let clientServerRatioW = (safeW > 0 && this._screens[i].containerWidth > 0)
+            ? (this._screens[i].containerWidth / safeW) : 1;
 
-        this._screens[i].height = Math.floor(height * clientServerRatioH);
-        this._screens[i].width = Math.floor(width * clientServerRatioW);
-        this._screens[i].serverWidth = width;
-        this._screens[i].serverHeight = height;
+        this._screens[i].height = Math.floor(safeH * clientServerRatioH);
+        this._screens[i].width = Math.floor(safeW * clientServerRatioW);
+        this._screens[i].serverWidth = safeW;
+        this._screens[i].serverHeight = safeH;
         this._screens[i].scale = Math.min(clientServerRatioH, clientServerRatioW);
 
 
@@ -418,18 +424,23 @@ export default class Display {
 
     applyServerResolution(width, height, screenIndex) {
         const clear = width === 0 && height === 0;
-        if (!clear && !(width > 0 && width <= MAX_FB_DIMENSION && height > 0 && height <= MAX_FB_DIMENSION)) {
+        if (!Number.isFinite(width) || !Number.isFinite(height) ||
+            (!clear && !(width > 0 && width <= MAX_FB_DIMENSION && height > 0 && height <= MAX_FB_DIMENSION))) {
             Log.Warn("Ignoring server resolution " + width + "x" + height + " for screen " + screenIndex + " (max " + MAX_FB_DIMENSION + ")");
             return false;
         }
+        const normW = clear ? 0 : Math.floor(width);
+        const normH = clear ? 0 : Math.floor(height);
 
+        let matched = false;
         for (let z = 0; z < this._screens.length; z++) {
             if (screenIndex === this._screens[z].screenIndex) {
-                this._screens[z].serverReportedWidth = width;
-                this._screens[z].serverReportedHeight = height;
+                this._screens[z].serverReportedWidth = normW;
+                this._screens[z].serverReportedHeight = normH;
+                matched = true;
             }
         }
-        return true;
+        return matched;
     }
 
     applyScreenPlan(screenPlan) {
@@ -450,14 +461,51 @@ export default class Display {
                 }
             }
         }
+        if (changes) {
+            this._lastTransparentRectId = "";
+        }
         return changes;
+    }
+
+    _resolveNonOverlappingPos(posX, posY, serverWidth, serverHeight, excludeIdx = -1) {
+        let x = Math.min(65535, Math.max(0, Math.round(Number.isFinite(posX) ? posX : 0)));
+        const y = Math.min(65535, Math.max(0, Math.round(Number.isFinite(posY) ? posY : 0)));
+        if (serverWidth > 0 && serverHeight > 0) {
+            let moved = true;
+            let guard = 0;
+            const maxIter = this._screens.length * 4 + 2;
+            while (moved && guard++ < maxIter) {
+                moved = false;
+                for (let i = 0; i < this._screens.length; i++) {
+                    if (i === excludeIdx) {
+                        continue;
+                    }
+                    const s = this._screens[i];
+                    if (x < s.x + s.serverWidth && x + serverWidth > s.x &&
+                        y < s.y + s.serverHeight && y + serverHeight > s.y) {
+                        x = s.x + s.serverWidth;
+                        moved = true;
+                    }
+                }
+            }
+        }
+        return { x, y };
     }
 
     addScreen(screenID, width, height, pixelRatio, containerHeight, containerWidth, scale, serverWidth, serverHeight, x, y, windowId, preservePosition = false) {
         if (!this._isPrimaryDisplay) {
             throw new Error("Cannot add a screen to a secondary display.");
         }
-        else if (containerHeight === 0 || containerWidth === 0 || pixelRatio === 0) {
+        if (this._disposed) {
+            return false;
+        }
+        if (!Number.isFinite(serverWidth) || !Number.isFinite(serverHeight) ||
+            serverWidth <= 0 || serverHeight <= 0 ||
+            serverWidth > MAX_FB_DIMENSION || serverHeight > MAX_FB_DIMENSION) {
+            Log.Warn("Invalid screen dimensions for secondary monitor.");
+            return false;
+        }
+        if (containerHeight === 0 || containerWidth === 0 || pixelRatio === 0) {
             Log.Warn("Invalid screen configuration.");
         }
         // A new or reattached screen has not received the current watermark yet
@@ -471,11 +519,19 @@ export default class Display {
             }
         }
 
+        if (screenIdx === 0) {
+            Log.Warn("Ignoring secondary screen registration using primary screenID.");
+            return false;
+        }
+
         if (screenIdx > 0) {
             //existing screen, update
             const existing_screen = this._screens[screenIdx];
-            const nextX = (preservePosition && typeof x === 'number' && Number.isFinite(x)) ? x : existing_screen.x;
-            const nextY = (preservePosition && typeof y === 'number' && Number.isFinite(y)) ? y : existing_screen.y;
+            const rawX = (preservePosition && typeof x === 'number' && Number.isFinite(x)) ? x : existing_screen.x;
+            const rawY = (preservePosition && typeof y === 'number' && Number.isFinite(y)) ? y : existing_screen.y;
+            const resolved = this._resolveNonOverlappingPos(rawX, rawY, serverWidth, serverHeight, screenIdx);
+            const nextX = resolved.x;
+            const nextY = resolved.y;
             if (existing_screen.serverHeight !== serverHeight || existing_screen.serverWidth !== serverWidth || existing_screen.width !== width || existing_screen.height !== height
                 || existing_screen.containerHeight !== containerHeight || existing_screen.containerWidth !== containerWidth || existing_screen.scale !== scale || existing_screen.pixelRatio !== pixelRatio ||
                 existing_screen.x !== nextX || existing_screen.y !== nextY) {
@@ -500,8 +556,12 @@ export default class Display {
                     const rects = (this._serverScreenRects && this._serverScreenRects.length > 0)
                         ? this._serverScreenRects
                         : (this._rfb._serverScreenRects || []);
-                    if (rects.length > 0 && rects[0].width > 0 && rects[0].height > 0) {
-                        this.applyServerResolution(rects[0].width, rects[0].height, 0);
+                    const primaryId = this._rfb._primaryServerScreenId;
+                    const primaryRect = (typeof primaryId === 'number' && rects.find(r => (r.id >>> 0) === (primaryId >>> 0))) || rects[0];
+                    if (primaryRect && primaryRect.width > 0 && primaryRect.height > 0) {
+                        this.applyServerResolution(primaryRect.width, primaryRect.height, 0);
+                    } else if (this._fbWidth > 0 && this._fbHeight > 0) {
+                        this.applyServerResolution(this._fbWidth, this._fbHeight, 0);
                     } else {
                         this.applyServerResolution(0, 0, 0);
                     }
@@ -509,8 +569,8 @@ export default class Display {
                 primaryS0 = this._rfb._screenSize(undefined, this._rfb._resizeSession).screens[0];
             }
 
-            let posX = (typeof x === 'number' && Number.isFinite(x)) ? x : 0;
-            let posY = (typeof y === 'number' && Number.isFinite(y)) ? y : 0;
+            let posX = 0;
+            let posY = 0;
             if (!preservePosition) {
                 //New Screen, add to far right until user repositions it
                 let rightMostY = 0;
@@ -523,19 +583,9 @@ export default class Display {
                 }
                 posY = rightMostY;
             } else {
-                // Avoid overlapping an existing screen if primary/siblings resized while disconnected
-                let moved = true;
-                while (moved) {
-                    moved = false;
-                    for (let i = 0; i < this._screens.length; i++) {
-                        const s = this._screens[i];
-                        if (posX < s.x + s.serverWidth && posX + serverWidth > s.x &&
-                            posY < s.y + s.serverHeight && posY + serverHeight > s.y) {
-                            posX = s.x + s.serverWidth;
-                            moved = true;
-                        }
-                    }
-                }
+                const resolved = this._resolveNonOverlappingPos(x, y, serverWidth, serverHeight, -1);
+                posX = resolved.x;
+                posY = resolved.y;
             }
 
             const new_screen = {
@@ -547,6 +597,7 @@ export default class Display {
                 serverHeight: serverHeight,
                 serverReportedWidth: 0,
                 serverReportedHeight: 0,
+                serverScreenId: null,
                 x: posX,
                 y: posY,
                 pixelRatio: pixelRatio,
@@ -573,6 +624,12 @@ export default class Display {
                     new URL('../app/port-relay-worker.js', import.meta.url));
                 this._portRelayWorker.port.start();
                 this._portRelayWorker.port.onmessage = (e) => {
+                    if (this._disposed) {
+                        if (e.data && e.data.port) {
+                            try { e.data.port.close(); } catch (err) {}
+                        }
+                        return;
+                    }
                     if (e.data.type === 'port') {
                         const idx = e.data.screenIndex;
                         const screen = this._screens[idx];
@@ -630,11 +687,13 @@ export default class Display {
     removeScreen(screenID) {
         let removed = false;
         let removedIndex = -1;
+        let removedServerScreenId = null;
         if (this._isPrimaryDisplay) {
             for (let i=1; i<this._screens.length; i++) {
                 if (this._screens[i].screenID == screenID) {
                     //flush all rects on target screen
                     this._flushRectsScreen(i);
+                    removedServerScreenId = this._screens[i].serverScreenId;
                     try { this._screens[i].channel?.close(); } catch (err) {}
                     try { this._screens[i].encodedFramePort?.close(); } catch (err) {}
                     this._portRelayWorker?.port.postMessage({ type: 'cleanup', screenIndex: i, screenID });
@@ -656,16 +715,20 @@ export default class Display {
                 }
             }
             if (removed) {
-                this._webrtcRelayQueue.delete(removedIndex);
-                const remapped = new Map();
-                for (const [idx, queue] of this._webrtcRelayQueue.entries()) {
-                    if (idx > removedIndex) {
-                        remapped.set(idx - 1, queue);
-                    } else if (idx < removedIndex) {
-                        remapped.set(idx, queue);
+                this._lastTransparentRectId = "";
+                for (const idx of Array.from(this._webrtcRelayQueue.keys())) {
+                    if (idx >= removedIndex) {
+                        this._webrtcRelayQueue.delete(idx);
                     }
                 }
-                this._webrtcRelayQueue = remapped;
+                if (removedServerScreenId !== null && this._rfb && Array.isArray(this._rfb._knownServerScreenIds)) {
+                    const stillInUse = this._screens.some(s => s.serverScreenId === removedServerScreenId);
+                    if (!stillInUse) {
+                        this._rfb._knownServerScreenIds = this._rfb._knownServerScreenIds.filter(
+                            id => id !== removedServerScreenId
+                        );
+                    }
+                }
             }
             if (removed && this._screens.length > 0) {
                 let minX = Number.MAX_SAFE_INTEGER;
@@ -698,6 +761,10 @@ export default class Display {
                         y: this._screens[i].y
                     });
                 }
+            }
+            if (removed && this._rfb && !this._rfb._resizeSession &&
+                this._rfb._webrtc && typeof this._rfb._webrtc._layoutWebRTCVideos === 'function') {
+                this._rfb._webrtc._layoutWebRTCVideos();
             }
             return removed;
         } else {
@@ -753,9 +820,14 @@ export default class Display {
             const rects = (this._serverScreenRects && this._serverScreenRects.length > 0)
                 ? this._serverScreenRects
                 : (this._rfb && this._rfb._serverScreenRects);
-            if (rects && rects.length > 0 && rects[0].width > 0 && rects[0].height > 0) {
-                width = rects[0].width;
-                height = rects[0].height;
+            const primaryId = this._rfb && this._rfb._primaryServerScreenId;
+            const primaryRect = rects && ((typeof primaryId === 'number' && rects.find(r => (r.id >>> 0) === (primaryId >>> 0))) || rects[0]);
+            if (primaryRect && primaryRect.width > 0 && primaryRect.height > 0) {
+                width = primaryRect.width;
+                height = primaryRect.height;
+            } else if (!(width > 0 && height > 0)) {
+                width = this._fbWidth;
+                height = this._fbHeight;
             }
         }
 
@@ -869,11 +941,23 @@ export default class Display {
     * Cleans up resources, should be called on a disconnect
     */
     dispose() {
+        this._disposed = true;
         if (this._frameStatsInterval) {
             clearInterval(this._frameStatsInterval);
             this._frameStatsInterval = null;
         }
         this.clear();
+
+        if (Array.isArray(this._syncFrameQueue)) {
+            for (const rect of this._syncFrameQueue) {
+                if ((rect.type === 'vid' || rect.type === 'bitmap') && rect.img && typeof rect.img.close === 'function') {
+                    try { rect.img.close(); } catch (err) {}
+                } else if (rect.type === 'video_frame' && rect.frame && typeof rect.frame.close === 'function') {
+                    try { rect.frame.close(); } catch (err) {}
+                }
+            }
+            this._syncFrameQueue = [];
+        }
 
         if (this._broadcastChannel) {
             if (!this._isPrimaryDisplay && this._boundHandleSecondaryDisplayMessage) {
@@ -975,6 +1059,12 @@ export default class Display {
         let that = data[1];
         let imageDecoder = data[2];
         imageDecoder.close();
+        if (that._disposed) {
+            if (chunk && chunk.image && typeof chunk.image.close === 'function') {
+                try { chunk.image.close(); } catch (err) {}
+            }
+            return;
+        }
         rect.img = chunk.image;
         that._asyncRenderQPush(rect);
     }
@@ -1008,6 +1098,10 @@ export default class Display {
                 const blob = new Blob([arr], {type: mime});
 
                 createImageBitmap(blob).then((bitmapImg) => {
+                    if (this._disposed) {
+                        try { bitmapImg.close(); } catch (err) {}
+                        return;
+                    }
                     rect.type = 'bitmap';
                     rect.img = bitmapImg;
                     this._asyncRenderQPush(rect);
@@ -1116,12 +1210,18 @@ export default class Display {
 
         if (rect.inPrimary) {
             let imageBmpPromise = createImageBitmap(img);
-            imageBmpPromise.then( function(bitmap) {
+            imageBmpPromise.then(function (bitmap) {
+                if (this._disposed || !this._renderer) {
+                    try { bitmap.close(); } catch (err) {}
+                    return;
+                }
                 this._renderer.transparentOverlayImg = bitmap;
-            }.bind(this) );
+            }.bind(this));
         }
 
-        this._renderer.transparentOverlayRect = rect;
+        if (this._renderer) {
+            this._renderer.transparentOverlayRect = rect;
+        }
         this._asyncRenderQPush(rect);
     }
 
@@ -1251,7 +1351,7 @@ export default class Display {
 
     // ===== PRIVATE METHODS =====
     _handleSecondaryDisplayMessage(event) {
-        if (this._isPrimaryDisplay || !event.data)
+        if (this._isPrimaryDisplay || this._disposed || !event.data)
             return;
 
         switch (event.data.eventType) {
@@ -1270,9 +1370,15 @@ export default class Display {
                     case 'transparent':
                         rect.x = rect.screenLocations[0].x;
                         rect.y = rect.screenLocations[0].y;
-                        this._renderer.transparentOverlayRect = rect;
+                        if (this._renderer) {
+                            this._renderer.transparentOverlayRect = rect;
+                        }
                         let imageBmpPromise = createImageBitmap(rect.arr);
                         imageBmpPromise.then(function (img) {
+                            if (this._disposed || !this._renderer) {
+                                try { img.close(); } catch (err) {}
+                                return;
+                            }
                             this._renderer.transparentOverlayImg = img;
                             this._renderer.drawTransparentOverlayImg();
                         }.bind(this));
@@ -1303,11 +1409,18 @@ export default class Display {
                         this._screens[0].y = event.data.y;
                     }
                     if (typeof prevScreenIndex === 'number' &&
-                        prevScreenIndex !== screenIndex &&
-                        this._rfb &&
-                        this._rfb._webrtc &&
-                        typeof this._rfb._webrtc._teardownStaleSecondaryWebRTC === 'function') {
-                        this._rfb._webrtc._teardownStaleSecondaryWebRTC(screenIndex);
+                        prevScreenIndex !== screenIndex) {
+                        if (this._localDecoder) {
+                            try { this._localDecoder.close(); } catch (err) {}
+                            this._localDecoder = null;
+                            this._localDecoderMeta.clear();
+                            this._localDecoderNeedKey = true;
+                        }
+                        if (this._rfb &&
+                            this._rfb._webrtc &&
+                            typeof this._rfb._webrtc._teardownStaleSecondaryWebRTC === 'function') {
+                            this._rfb._webrtc._teardownStaleSecondaryWebRTC(screenIndex);
+                        }
                     }
                     Log.Info(`Screen with index (${screenIndex}) successfully registered with the primary display.`);
                     if (this._screens.length > 0) {
@@ -1323,7 +1436,20 @@ export default class Display {
                             new URL('../app/port-relay-worker.js', import.meta.url));
                         this._relayWorker.port.start();
                         this._relayWorker.port.onmessage = (e) => {
+                            if (this._disposed) {
+                                if (e.data && e.data.port) {
+                                    try { e.data.port.close(); } catch (err) {}
+                                }
+                                return;
+                            }
                             if (e.data.type === 'port') {
+                                if ((e.data.screenID && e.data.screenID !== this._screenID) ||
+                                    (typeof e.data.screenIndex === 'number' && e.data.screenIndex !== this._screens[0].screenIndex)) {
+                                    if (e.data.port) {
+                                        try { e.data.port.close(); } catch (err) {}
+                                    }
+                                    return;
+                                }
                                 if (this._encodedFramePort && this._encodedFramePort !== e.data.port) {
                                     try { this._encodedFramePort.close(); } catch (err) {}
                                 }
@@ -1347,6 +1473,9 @@ export default class Display {
     }
 
     _pushSyncRects() {
+        if (this._disposed || !this._renderer) {
+            return;
+        }
         let drawRectCnt = 0;
         whileLoop:
         while (this._syncFrameQueue.length > 0) {
@@ -1401,7 +1530,7 @@ export default class Display {
             this._renderer?.drawTransparentOverlayImg()
         }
 
-        if (this._syncFrameQueue.length > 0) {
+        if (!this._disposed && this._syncFrameQueue.length > 0) {
             window.requestAnimationFrame( () => { this._pushSyncRects(); });
         }
     }
@@ -1411,11 +1540,20 @@ export default class Display {
             const frame = this._asyncFrameQueue[i];
             for (let x=0; x < frame[2].length; x++) {
                 const rect = frame[2][x];
-                for (let y=0; y < rect.screenLocations.length; y++) {
-                    if (rect.screenLocations[y].screenIndex === screenIndex) {
+                for (let y = rect.screenLocations.length - 1; y >= 0; y--) {
+                    const loc = rect.screenLocations[y];
+                    if (loc.screenIndex === screenIndex) {
+                        if (rect.type === 'video_frame' && rect.screenId === screenIndex && rect.frame) {
+                            try { rect.frame.close(); } catch (err) {}
+                            rect.frame = null;
+                        }
                         rect.screenLocations.splice(y, 1);
-                        break;
+                    } else if (loc.screenIndex > screenIndex) {
+                        loc.screenIndex -= 1;
                     }
+                }
+                if (rect.type === 'video_frame' && rect.screenId > screenIndex) {
+                    rect.screenId -= 1;
                 }
             }
         }
@@ -1583,6 +1721,9 @@ export default class Display {
     Push the oldest frame in the buffer to the canvas if it is marked ready
     */
     _pushAsyncFrame(force=false) {
+        if (this._disposed) {
+            return;
+        }
         // Record frame-to-frame interval
         perfLogger.recordFrameInterval();
 
@@ -1707,25 +1848,29 @@ export default class Display {
                                 }
                                 break;
                             case 'video_frame':
-                                secondaryScreenRects++;
                                 if (this._screens[screenLocation.screenIndex]?.encodedFramePort) {
                                     // Encoded bytes already forwarded by KasmVideoDecoder; release frame.
-                                    if (a.frame)
+                                    if (a.frame) {
+                                        secondaryScreenRects++;
                                         a.frame.close();
+                                    }
                                 } else if (a.frame && a.frame.format !== null) {
-                                    if (this._screens[screenLocation.screenIndex]?.channel) {
+                                    secondaryScreenRects++;
+                                    const targetScreen = this._screens[screenLocation.screenIndex];
+                                    if (targetScreen?.channel) {
                                         Log.Debug(`[PRIMARY] Converting VideoFrame to ImageBitmap`);
                                         const bitmapStart = perfLogger.start('imageBitmapCreate');
-                                        createImageBitmap(a.frame).then((bitmap) => {
+                                        const frameRef = a.frame;
+                                        createImageBitmap(frameRef).then((bitmap) => {
                                             perfLogger.end('imageBitmapCreate', bitmapStart);
+                                            try { frameRef.close(); } catch (err) {}
 
-                                            const targetChannel = this._screens[screenLocation.screenIndex]?.channel;
-                                            if (!targetChannel) {
+                                            if (this._disposed || this._screens[screenLocation.screenIndex] !== targetScreen || !targetScreen.channel) {
                                                 bitmap.close();
                                                 return;
                                             }
                                             const broadcastStart = perfLogger.start('broadcastChannelSend');
-                                            targetChannel.postMessage({
+                                            targetScreen.channel.postMessage({
                                                 eventType: 'rect',
                                                 rect: {
                                                     type: 'bitmap',
@@ -1744,6 +1889,7 @@ export default class Display {
                                             Log.Debug(`[PRIMARY] ImageBitmap posted to secondary screen ${screenLocation.screenIndex}`);
                                         }).catch((error) => {
                                             perfLogger.end('imageBitmapCreate', bitmapStart);
+                                            try { frameRef.close(); } catch (err) {}
                                             Log.Error(`[PRIMARY] Failed to create ImageBitmap from VideoFrame: ${error.message}`);
                                         });
                                     } else {

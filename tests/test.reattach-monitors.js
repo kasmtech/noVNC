@@ -1,8 +1,16 @@
+/* global globalThis */
 const expect = chai.expect;
 
 import RFB from '../core/rfb.js';
 import KasmVideoDecoder from '../core/decoders/kasmvideo.js';
 import { encodings } from '../core/encodings.js';
+import {
+    deriveConnectionID,
+    normalizeWaylandRect,
+    compactMonitorRects,
+    computeMonitorBounds,
+    validateDesktopLayout,
+} from '../core/util/multi-monitor.js';
 import UI from '../app/ui.js';
 import ScreenUI from '../app/ui_screen.js';
 import FakeWebSocket from './fake.websocket.js';
@@ -12,9 +20,25 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
 
     let clock;
     let raf;
+    let realSetTimeout;
     let container;
     let rfbs;
-    let displays;
+    let origSearch;
+
+    function nextTick() {
+        return new Promise(r => realSetTimeout(r, 0));
+    }
+
+    function setTestSearch(search) {
+        if (window.history && typeof window.history.replaceState === 'function' &&
+            !window.history.replaceState._isTestStub) {
+            const urlObj = new URL(window.location.href);
+            urlObj.search = search;
+            window.history.replaceState(null, '', urlObj.toString());
+        } else {
+            window.location.search = search;
+        }
+    }
 
     function createBroadcastChannelBus() {
         const channelsByName = new Map();
@@ -126,18 +150,20 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
 
     beforeEach(function () {
         FakeWebSocket.replace();
+        realSetTimeout = window.setTimeout;
+        origSearch = window.location.search || '';
         clock = sinon.useFakeTimers(Date.now());
         raf = window.requestAnimationFrame;
         window.requestAnimationFrame = (cb) => setTimeout(cb, 0);
         container = document.createElement('div');
         document.body.appendChild(container);
         rfbs = [];
-        displays = [];
         const bus = createBroadcastChannelBus();
-        globalThis.__origBroadcastChannel = globalThis.BroadcastChannel;
-        globalThis.BroadcastChannel = bus.MockBroadcastChannel;
-        if (typeof window !== 'undefined') {
-            window.BroadcastChannel = bus.MockBroadcastChannel;
+        window.__origBroadcastChannel = window.BroadcastChannel;
+        window.BroadcastChannel = bus.MockBroadcastChannel;
+        if (typeof globalThis !== 'undefined') {
+            globalThis.__origBroadcastChannel = globalThis.BroadcastChannel;
+            globalThis.BroadcastChannel = bus.MockBroadcastChannel;
         }
     });
 
@@ -149,21 +175,30 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
                 }
             } catch (e) {}
         }
-        for (const d of displays) {
-            try { d.dispose(); } catch (e) {}
+        clearTimeout(UI._pendingAutoconnectTimer);
+        UI._pendingAutoconnectTimer = null;
+        if (UI._pendingSecondaryCloseTimers) {
+            for (const t of UI._pendingSecondaryCloseTimers.values()) {
+                clearTimeout(t);
+            }
+            UI._pendingSecondaryCloseTimers.clear();
         }
         UI.rfb = undefined;
         UI.monitors = [];
         UI.sortedMonitors = [];
         UI.registeredWindows = new Map([['primary', 'primary']]);
         UI.displayWindows = new Map([['primary', 'primary']]);
+        UI.windowTargetBounds.clear();
         UI.savedMonitorLayout.clear();
         UI.savedServerScreens = { primaryServerScreenId: null, knownServerScreenIds: [] };
         UI._restoringMonitorLayout = false;
         try { window.sessionStorage?.clear(); } catch (e) {}
+        try { window.localStorage?.clear(); } catch (e) {}
         try { ScreenUI.disconnect(false); } catch (e) {}
         ScreenUI.autoReattach = false;
         ScreenUI.lastPrimaryScreenID = null;
+        ScreenUI._pendingPrimaryScreenID = null;
+        ScreenUI._registrationConfirmed = false;
         ScreenUI.screen = {};
         ScreenUI.screenID = null;
         if (ScreenUI.controlChannel) {
@@ -185,9 +220,10 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
         if (container && container.parentNode) {
             container.parentNode.removeChild(container);
         }
-        globalThis.BroadcastChannel = globalThis.__origBroadcastChannel;
-        if (typeof window !== 'undefined') {
-            window.BroadcastChannel = globalThis.__origBroadcastChannel;
+        setTestSearch(origSearch);
+        window.BroadcastChannel = window.__origBroadcastChannel;
+        if (typeof globalThis !== 'undefined') {
+            globalThis.BroadcastChannel = globalThis.__origBroadcastChannel;
         }
         window.requestAnimationFrame = raf;
         clock.restore();
@@ -319,7 +355,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
 
         const s1 = secondary.attachSecondaryDisplay(null);
         // Drain SharedWorker MessagePort handoff
-        for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+        for (let i = 0; i < 6; i++) await nextTick();
         clock.tick(10);
 
         // Disconnect primary & secondary
@@ -330,7 +366,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
         const primary2 = makePrimaryRFB(1920, 1080);
         const secondary2 = makeSecondaryRFB(1280, 720);
         secondary2.reattachSecondaryDisplay({ ...s1, x: 1920, y: 120 }, null);
-        for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+        for (let i = 0; i < 6; i++) await nextTick();
         clock.tick(10);
 
         // Verify BroadcastChannel Canvas2D rect relay to reattached secondary
@@ -346,12 +382,12 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
         expect(secondary2._display._encodedFramePort).to.not.be.null;
 
         const decodedCalls = [];
-        const origVideoDecoder = globalThis.VideoDecoder;
-        const origEncodedChunk = globalThis.EncodedVideoChunk;
-        globalThis.EncodedVideoChunk = class MockEncodedVideoChunk {
+        const origVideoDecoder = window.VideoDecoder;
+        const origEncodedChunk = window.EncodedVideoChunk;
+        window.EncodedVideoChunk = class MockEncodedVideoChunk {
             constructor(init) { Object.assign(this, init); }
         };
-        globalThis.VideoDecoder = class MockVideoDecoder {
+        window.VideoDecoder = class MockVideoDecoder {
             constructor({ output }) { this._output = output; }
             configure() {}
             decode(chunk) {
@@ -367,6 +403,10 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             }
             close() {}
         };
+        if (typeof globalThis !== 'undefined') {
+            globalThis.EncodedVideoChunk = window.EncodedVideoChunk;
+            globalThis.VideoDecoder = window.VideoDecoder;
+        }
         const drawVideoSpy = sinon.spy(secondary2._display, 'drawVideoFrame');
         try {
             const decoder = new KasmVideoDecoder(primary2, primary2._display);
@@ -380,13 +420,17 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             decoder._readData = () => [1, encodings.pseudoEncodingStreamingModeAVC, payload];
             const ok = decoder._processVideoFrameRect(1, 1, 1940, 140, 640, 480, sock, primary2._display, 24, 2);
             expect(ok).to.equal(true);
-            for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+            for (let i = 0; i < 6; i++) await nextTick();
             expect(decodedCalls.length).to.equal(1);
             expect(drawVideoSpy.calledOnce).to.equal(true);
             expect(drawVideoSpy.firstCall.args.slice(1, 5)).to.deep.equal([20, 20, 640, 480]);
         } finally {
-            globalThis.VideoDecoder = origVideoDecoder;
-            globalThis.EncodedVideoChunk = origEncodedChunk;
+            window.VideoDecoder = origVideoDecoder;
+            window.EncodedVideoChunk = origEncodedChunk;
+            if (typeof globalThis !== 'undefined') {
+                globalThis.VideoDecoder = origVideoDecoder;
+                globalThis.EncodedVideoChunk = origEncodedChunk;
+            }
         }
     });
 
@@ -440,9 +484,9 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
 
         // Staggered reattach: win-right reattaches BEFORE win-left!
         const secRight = makeSecondaryRFB(1600, 900);
-        window.location.search = '?windowId=win-right';
+        setTestSearch('?windowId=win-right');
         secRight.reattachSecondaryDisplay({ screenID: 'old-r', x: 3200, y: 180 }, null);
-        window.location.search = '';
+        setTestSearch('');
         // Temporarily normalized to [primary (0,0), win-right (1920,180)], WITHOUT clobbering savedMonitorLayout
         expect(primary2._display.screens[0].x).to.equal(0);
         expect(primary2._display.screens[1].x).to.equal(1920);
@@ -451,9 +495,9 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
 
         // Now win-left reattaches (simulate windowId via direct reattach message)
         const secLeft = makeSecondaryRFB(1280, 720);
-        window.location.search = '?windowId=win-left';
+        setTestSearch('?windowId=win-left');
         secLeft.reattachSecondaryDisplay({ screenID: 'old-l', x: 0, y: 0 }, null);
-        window.location.search = '';
+        setTestSearch('');
 
         // Full 3-monitor layout must be accurately restored: win-left (0,0), primary (1280,0), win-right (3200,180)
         expect(primary2._display.screens[0].x).to.equal(1280);
@@ -473,7 +517,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             ScreenUI.controlChannel.close();
             ScreenUI.controlChannel = null;
         }
-        window.location.search = '?windowId=win-screenui';
+        setTestSearch('?windowId=win-screenui');
         ScreenUI.connect();
         expect(ScreenUI.autoReattach).to.equal(true);
         const initialScreenId = ScreenUI.screenID;
@@ -492,7 +536,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
         expect(primary3._display.screens.length).to.equal(2);
         expect(ScreenUI.lastPrimaryScreenID).to.equal(primary3._display.screenID);
 
-        window.location.search = '';
+        setTestSearch('');
         ScreenUI.disconnect(false);
         if (ScreenUI.controlChannel) {
             ScreenUI.controlChannel.close();
@@ -542,9 +586,9 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
         primary2.addEventListener('screenregistered', UI.screenRegistered);
 
         const secBot = makeSecondaryRFB(1280, 720);
-        window.location.search = '?windowId=win-bottom';
+        setTestSearch('?windowId=win-bottom');
         secBot.reattachSecondaryDisplay({ screenID: 'old-bot', x: 200, y: 1800 }, null);
-        window.location.search = '';
+        setTestSearch('');
 
         // Normalized active subset [primary (0, 720), win-bottom (200, 1800)] -> [(0, 0), (200, 1080)]
         expect(primary2._display.screens[0].x).to.equal(0);
@@ -564,9 +608,9 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
         primary3.addEventListener('screenregistered', UI.screenRegistered);
 
         const secBot2 = makeSecondaryRFB(1280, 720);
-        window.location.search = '?windowId=win-bottom';
+        setTestSearch('?windowId=win-bottom');
         secBot2.reattachSecondaryDisplay(sBotScreen, null);
-        window.location.search = '';
+        setTestSearch('');
 
         expect(primary3._display.screens[0].y).to.equal(0);
         expect(primary3._display.screens[1].x).to.equal(200);
@@ -624,12 +668,12 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
         primary2.addEventListener('screenregistered', UI.screenRegistered);
 
         const secTop = makeSecondaryRFB(1280, 720);
-        window.location.search = '?windowId=win-top';
+        setTestSearch('?windowId=win-top');
         secTop.reattachSecondaryDisplay({ screenID: 'old-top', x: 0, y: 0 }, null);
         const secSide = makeSecondaryRFB(1600, 900);
-        window.location.search = '?windowId=win-side';
+        setTestSearch('?windowId=win-side');
         secSide.reattachSecondaryDisplay({ screenID: 'old-side', x: 1920, y: 360 }, null);
-        window.location.search = '';
+        setTestSearch('');
 
         // Exact L-shaped coordinates must survive restore intact
         expect(primary2._display.screens[0].x).to.equal(0);
@@ -694,12 +738,12 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
         primary2.addEventListener('screenregistered', UI.screenRegistered);
 
         const sec1 = makeSecondaryRFB(1920, 1080);
-        window.location.search = '?windowId=win-1';
+        setTestSearch('?windowId=win-1');
         sec1.reattachSecondaryDisplay({ screenID: 'old-1', x: 1920, y: 0 }, null);
         const sec2 = makeSecondaryRFB(1920, 1200);
-        window.location.search = '?windowId=win-2';
+        setTestSearch('?windowId=win-2');
         sec2.reattachSecondaryDisplay({ screenID: 'old-2', x: 0, y: 1200 }, null);
-        window.location.search = '';
+        setTestSearch('');
 
         // Open Displays panel and click Refresh — must NOT scramble (0,1200) into (0,1080)
         UI.openDisplays();
@@ -787,9 +831,9 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             // 30ms later, secondary reattaches with exact matching size 2508x1404
             clock.tick(30);
             const sec = makeSecondaryRFB(2508, 1404);
-            window.location.search = '?windowId=win-left';
+            setTestSearch('?windowId=win-left');
             sec.reattachSecondaryDisplay({ screenID: 'old-left', x: 0, y: 0 }, null);
-            window.location.search = '';
+            setTestSearch('');
 
             // Advance past 500ms resize debounce: layout matches server 100%, so SetDesktopSize is skipped!
             clock.tick(600);
@@ -943,9 +987,9 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             window.outerHeight = 1400;
 
             const secLeft = makeSecondaryRFB(2508, 1404);
-            window.location.search = '?windowId=win-phys-left';
+            setTestSearch('?windowId=win-phys-left');
             const leftScreen = secLeft.attachSecondaryDisplay({ left: 0, top: 0, width: 2560, height: 1400 });
-            window.location.search = '';
+            setTestSearch('');
 
             // Secondary (left) should be placed at x=0 and Primary (right) shifted to x=2508!
             expect(primary._display.screens[1].screenID).to.equal(leftScreen.screenID);
@@ -968,9 +1012,9 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             window.outerHeight = 1080;
 
             const secTop = makeSecondaryRFB(1920, 1080);
-            window.location.search = '?windowId=win-phys-top';
+            setTestSearch('?windowId=win-phys-top');
             const topScreen = secTop.attachSecondaryDisplay({ left: 0, top: 0, width: 1920, height: 1080 });
-            window.location.search = '';
+            setTestSearch('');
 
             expect(primary2._display.screens[1].screenID).to.equal(topScreen.screenID);
             expect(primary2._display.screens[1].x).to.equal(0);
@@ -1125,9 +1169,9 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
         primary.addEventListener('reattachwindowcomplete', UI._pruneSavedMonitorLayout);
 
         const sec2 = makeSecondaryRFB(2560, 1400);
-        window.location.search = '?windowId=win-2';
+        setTestSearch('?windowId=win-2');
         sec2.attachSecondaryDisplay(null);
-        window.location.search = '';
+        setTestSearch('');
         expect(primary._display.screens[1].x).to.equal(2560);
         expect(UI.savedMonitorLayout.get('win-2')).to.deep.equal({ x: 2560, y: 0 });
 
@@ -1145,9 +1189,9 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
 
         // 2. Closing middle monitor of 3 must close the gap BEFORE SetDesktopSize is sent!
         const sec3 = makeSecondaryRFB(1920, 1080);
-        window.location.search = '?windowId=win-3';
+        setTestSearch('?windowId=win-3');
         sec3.attachSecondaryDisplay(null);
-        window.location.search = '';
+        setTestSearch('');
         expect(primary._display.screens.length).to.equal(3);
         expect(primary._display.screens[2].x).to.equal(5120);
 
@@ -1172,9 +1216,9 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             });
             UI.setScreenPlan();
             const secNew = makeSecondaryRFB(1600, 900);
-            window.location.search = '?windowId=win-2';
+            setTestSearch('?windowId=win-2');
             secNew.attachSecondaryDisplay(null);
-            window.location.search = '';
+            setTestSearch('');
             // Primary stays at (0, 1080), top secondary stays at (0, 0), new 3rd monitor joins cleanly at (2560, 0)!
             expect(primary._display.screens[0].y).to.equal(1080);
             expect(primary._display.screens[1].y).to.equal(0);
@@ -1209,9 +1253,9 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
         // Primary's canvas must NOT expand to full 3520px fbWidth while awaiting secondary reattach!
         expect(priResized._canvas.width).to.equal(1600);
         const secR = makeSecondaryRFB(1920, 1080);
-        window.location.search = '?windowId=win-r';
+        setTestSearch('?windowId=win-r');
         secR.reattachSecondaryDisplay({ screenID: 'old-r', x: 1600, y: 0 }, null);
-        window.location.search = '';
+        setTestSearch('');
         // Because Primary grew to 2560x1400, getScreenPlan ignores stale 1600x900 and pushes win-r to x=2560!
         expect(priResized._display.screens[1].x).to.equal(2560);
 
@@ -1263,9 +1307,9 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             primary.addEventListener('screenregistered', UI.screenRegistered);
 
             const secLeft = makeSecondaryRFB(2560, 1400);
-            window.location.search = '?windowId=win-wl-left';
+            setTestSearch('?windowId=win-wl-left');
             secLeft.attachSecondaryDisplay({ left: 0, top: 0, width: 2560, height: 1400 });
-            window.location.search = '';
+            setTestSearch('');
             expect(primary._display.screens[1].x).to.equal(0);
             expect(primary._display.screens[0].x).to.equal(2560);
 
@@ -1285,9 +1329,9 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             priBottom.addEventListener('screenregistered', UI.screenRegistered);
 
             const secTallTop = makeSecondaryRFB(1920, 1200);
-            window.location.search = '?windowId=win-tall-top';
+            setTestSearch('?windowId=win-tall-top');
             secTallTop.attachSecondaryDisplay({ left: 0, top: 0, width: 1920, height: 1080 });
-            window.location.search = '';
+            setTestSearch('');
             expect(priBottom._display.screens[1].x).to.equal(0);
             expect(priBottom._display.screens[1].y).to.equal(0);
             expect(priBottom._display.screens[0].x).to.equal(0);
@@ -1333,6 +1377,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             window.moveTo = (x, y) => moveToCalls.push([x, y]);
             window.resizeTo = (w, h) => resizeToCalls.push([w, h]);
             window.history = { replaceState: (...args) => replaceStateCalls.push(args) };
+            window.history.replaceState._isTestStub = true;
 
             const primary = makePrimaryRFB(2560, 1400);
             const receivedRegisters = [];
@@ -1343,7 +1388,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
                 }
             });
 
-            window.location.search = '?windowId=win-wl0&targetLeft=0&targetTop=0&targetWidth=2560&targetHeight=1400';
+            setTestSearch('?windowId=win-wl0&targetLeft=0&targetTop=0&targetWidth=2560&targetHeight=1400');
             ScreenUI.connect();
 
             expect(moveToCalls).to.deep.equal([[0, 0]]);
@@ -1358,7 +1403,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             });
             obs.close();
         } finally {
-            window.location.search = '';
+            setTestSearch('');
             window.screenLeft = origScreenLeft;
             window.screenTop = origScreenTop;
             window.outerWidth = origOuterWidth;
@@ -1703,19 +1748,21 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
 
             // 1. Both windows still open after Primary tab reload (empty sessionStorage, cleared displayWindows)
             //    Pre-seed localStorage desired 2-display state + active ScreenUI on Monitor 2 (800x600 mock windows)
-            window.localStorage.setItem(UI.SAVED_DESIRED_SECONDARIES_KEY, JSON.stringify({
+            const desiredKey = UI._getDesiredSecondariesKey();
+            window.localStorage.setItem(desiredKey, JSON.stringify({
                 count: 1,
                 windows: [{ windowId: 'open-sec-1', targetBounds: { left: 1920, top: 0, width: 1920, height: 1080 } }],
                 layout: { primary: { x: 800, y: 0 }, 'open-sec-1': { x: 0, y: 0 } },
                 updatedAt: Date.now()
             }));
-            window.location.search = '?windowId=open-sec-1';
+            setTestSearch('?windowId=open-sec-1');
             ScreenUI.start();
 
             let openCalls = [];
             window.open = (url, target, features) => {
-                openCalls.push({ url, target, features });
-                return { closed: false, screen: { left: 1920, top: 0, width: 1920, height: 1080 } };
+                const fakeWin = { closed: false, screen: { left: 1920, top: 0, width: 1920, height: 1080 } };
+                openCalls.push({ url, target, features, fakeWin });
+                return fakeWin;
             };
 
             // Simulate ScreenUI already having replied to probe_secondaries when UI loads
@@ -1740,7 +1787,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             p1._resizeSession = true;
             p1._clipViewport = true;
             p1._updateConnectionState('connected');
-            window.location.search = '';
+            setTestSearch('');
 
             // First server update arrives while server is currently in 1-display mode (1 -> 2 transition)
             p1._sock._websocket._receiveData(buildServerExtDesktop([
@@ -1775,7 +1822,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             expect(UI._loadDesiredSecondaries().count).to.equal(0);
 
             // Restore desired 2-display state as if user kept 2 displays before disconnecting for Work
-            window.localStorage.setItem(UI.SAVED_DESIRED_SECONDARIES_KEY, JSON.stringify({
+            window.localStorage.setItem(desiredKey, JSON.stringify({
                 count: 1,
                 windows: [{ windowId: 'open-sec-1', targetBounds: { left: 1920, top: 0, width: 1920, height: 1080 } }],
                 layout: { primary: { x: 800, y: 0 }, 'open-sec-1': { x: 0, y: 0 } },
@@ -1845,11 +1892,14 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
 
             // 4. Explicit 2 -> 1 while disconnected: Monitor 2 closes -> clears desired secondaries so next Connect stays 1 display
             const connId = pHome.connectionID;
+            const restoredWin = UI.displayWindows.get(restoredWinId);
             UI.disconnect();
             expect(UI.rfb).to.equal(undefined);
+            restoredWin.closed = true;
             const closingCh = new BroadcastChannel(connId);
             closingCh.postMessage({ eventType: 'secondaryclosed', windowId: restoredWinId });
             closingCh.close();
+            clock.tick(200);
             expect(UI._loadDesiredSecondaries().count).to.equal(0);
             openCalls = [];
             UI.displayWindows = new Map([['primary', 'primary']]);
@@ -1873,7 +1923,341 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             if (window.screen) {
                 window.screen.isExtended = origIsExtended;
             }
-            window.location.search = '';
+            setTestSearch('');
         }
+    });
+
+    it('should handle pure multi-monitor helpers (hash connectionID, asymmetric Wayland, 2x2 compaction, bounds, validation)', function () {
+        expect(deriveConnectionID('https://host:8444/index.html?host=a#path=foo/bar')).to.equal('https://host:8444/');
+        expect(deriveConnectionID('https://host:8444/screen.html?windowId=1#foo/bar')).to.equal('https://host:8444/');
+
+        // Asymmetric monitors on Wayland (laptop 1440x900 @ 0,0 + external 1920x1080 @ 1440,0)
+        const asymExt = { left: 1440, top: 0, width: 1920, height: 1080, availLeft: 1440, availTop: 0, availWidth: 1920, availHeight: 1080 };
+        expect(normalizeWaylandRect(0, 0, 1920, 1080, asymExt)).to.deep.equal({ left: 1440, top: 0, width: 1920, height: 1080 });
+        // Lagging win.screen on X11 Mon1 while window is actually at global 3840 on Mon2 must NOT double-shift
+        const mon1 = { left: 1920, top: 0, width: 1920, height: 1080, availLeft: 1920, availTop: 0, availWidth: 1920, availHeight: 1080 };
+        expect(normalizeWaylandRect(3840, 0, 1920, 1080, mon1)).to.deep.equal({ left: 3840, top: 0, width: 1920, height: 1080 });
+        // Windows minimized (-32000, -32000) must NOT shift
+        expect(normalizeWaylandRect(-32000, -32000, 160, 28, mon1)).to.deep.equal({ left: -32000, top: -32000, width: 160, height: 28 });
+
+        // 4-monitor 2x2 grid compaction when M0 grows
+        const grid = [
+            { x: 0, y: 0, w: 256, h: 144 },
+            { x: 192, y: 0, w: 192, h: 108 },
+            { x: 0, y: 108, w: 192, h: 108 },
+            { x: 192, y: 108, w: 192, h: 108 },
+        ];
+        compactMonitorRects(grid);
+        expect(grid[1].x).to.equal(256);
+        expect(grid[2].y).to.equal(144);
+        expect(grid[3].x >= 192 && grid[3].y >= 144).to.equal(true);
+        expect(UI._hasMonitorOverlap({
+            screens: grid.map(g => ({ x: g.x, y: g.y, serverWidth: g.w, serverHeight: g.h }))
+        })).to.equal(false);
+
+        // Vertical stack compaction preserves vertical stacking when top monitor grows
+        const vstack = [
+            { x: 0, y: 0, w: 128, h: 108 },
+            { x: 0, y: 72, w: 192, h: 108 },
+        ];
+        compactMonitorRects(vstack);
+        expect(vstack[1]).to.deep.equal({ x: 0, y: 108, w: 192, h: 108 });
+
+        // 3-monitor L-shape compaction closes gaps when Primary shrinks
+        const lshape = [
+            { x: 0, y: 0, w: 140, h: 90 },
+            { x: 192, y: 0, w: 192, h: 108 },
+            { x: 0, y: 108, w: 140, h: 108 },
+        ];
+        compactMonitorRects(lshape);
+        expect(lshape[1].x).to.equal(140);
+        expect(lshape[2].y).to.equal(90);
+
+        // Bounds calculation with negative/non-zero origin
+        const bounds = computeMonitorBounds([{ x: -50, y: 20, w: 100, h: 60 }, { x: 50, y: 20, w: 120, h: 60 }], 600, 400);
+        expect(bounds.left).to.equal(-50);
+        expect(bounds.top).to.equal(20);
+        expect(bounds.width).to.equal(220);
+        expect(bounds.height).to.equal(60);
+
+        // Layout validation guards U16/bounds/integers
+        expect(validateDesktopLayout({
+            serverWidth: 1920,
+            serverHeight: 1080,
+            screens: [{ x: 0, y: 0, serverWidth: 1920, serverHeight: 1080 }]
+        })).to.equal(true);
+        expect(validateDesktopLayout({
+            serverWidth: 1920,
+            serverHeight: 1080,
+            screens: [{ x: -10, y: 0, serverWidth: 1920, serverHeight: 1080 }]
+        })).to.equal(false);
+        expect(validateDesktopLayout({
+            serverWidth: 1920,
+            serverHeight: 1080,
+            screens: [{ x: 70000, y: 0, serverWidth: 1920, serverHeight: 1080 }]
+        })).to.equal(false);
+        expect(validateDesktopLayout({
+            serverWidth: 1920,
+            serverHeight: 1080,
+            screens: [{ x: 0.5, y: 0, serverWidth: 1920, serverHeight: 1080 }]
+        })).to.equal(false);
+    });
+
+    it('should support late expectSecondaryScreens, non-ExtendedDesktopSize timeout, and late ExtendedDesktopSize in resize=false', function () {
+        // 1. Late expectSecondaryScreens after _supportsSetDesktopSize=true works and _windowResize keeps 1500ms deferral
+        const primary = makePrimaryRFB(1920, 1080);
+        primary._supportsSetDesktopSize = true;
+        primary._expectedSecondaryScreens = 0;
+        const setDesktopSizeSpy = sinon.spy(RFB.messages, 'setDesktopSize');
+        try {
+            primary.expectSecondaryScreens(1);
+            expect(primary._expectedSecondaryScreens).to.equal(1);
+            primary._windowResize();
+            clock.tick(600);
+            expect(setDesktopSizeSpy.calledOnce).to.equal(false);
+            clock.tick(1000);
+            expect(primary._expectedSecondaryScreens).to.equal(0);
+            expect(primary._reattachWindowDone).to.equal(true);
+            expect(setDesktopSizeSpy.calledOnce).to.equal(true);
+        } finally {
+            setDesktopSizeSpy.restore();
+        }
+
+        // 2. Non-ExtendedDesktopSize server with expectedSecondaryScreens > 0 never leaves canvas 0x0 and completes after 1500ms
+        const host = document.createElement('div');
+        Object.defineProperty(host, 'offsetWidth', { value: 1280, configurable: true });
+        Object.defineProperty(host, 'offsetHeight', { value: 720, configurable: true });
+        host.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1280, height: 720 });
+        container.appendChild(host);
+        const touch = document.createElement('textarea');
+        const noExt = new RFB(host, touch, 'wss://host:8444/websockify', { expectedSecondaryScreens: 1 }, undefined, true);
+        rfbs.push(noExt);
+        clock.tick();
+        noExt._sock._websocket._open();
+        noExt._supportsSetDesktopSize = false;
+        noExt._resize(1280, 720);
+        noExt._updateConnectionState('connected');
+        noExt._scheduleRemoteResize();
+        expect(noExt._canvas.width).to.equal(1280);
+        expect(noExt._canvas.height).to.equal(720);
+        clock.tick(1600);
+        expect(noExt._expectedSecondaryScreens).to.equal(0);
+
+        // 3. resize=false with secondary attaching BEFORE ExtendedDesktopSize updates primary viewport from ExtendedDesktopSize
+        const host3 = document.createElement('div');
+        Object.defineProperty(host3, 'offsetWidth', { value: 1000, configurable: true });
+        Object.defineProperty(host3, 'offsetHeight', { value: 800, configurable: true });
+        host3.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1000, height: 800 });
+        container.appendChild(host3);
+        const priNoRes = new RFB(host3, document.createElement('textarea'), 'wss://host:8444/websockify', {}, undefined, true);
+        rfbs.push(priNoRes);
+        clock.tick();
+        priNoRes._sock._websocket._open();
+        priNoRes._fbWidth = 1920;
+        priNoRes._fbHeight = 1080;
+        priNoRes._fbDepth = 24;
+        priNoRes._resizeSession = false;
+        priNoRes._scaleViewport = true;
+        priNoRes._supportsSetDesktopSize = false;
+        priNoRes._updateConnectionState('connected');
+        const secEarly = makeSecondaryRFB(1280, 720);
+        secEarly.attachSecondaryDisplay(null);
+        expect(priNoRes._display.screens.length).to.equal(2);
+        const extLater = [
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+            (3200 >> 8) & 0xff, 3200 & 0xff, (1080 >> 8) & 0xff, 1080 & 0xff,
+            0xff, 0xff, 0xfe, 0xcc, 0x02, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x3b, 0x00, 0x00, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x02, 0x49, 0x07, 0x80, 0x00, 0x00, 0x05, 0x00, 0x02, 0xd0, 0x00, 0x00, 0x00, 0x00,
+        ];
+        priNoRes._sock._websocket._receiveData(new Uint8Array(extLater));
+        expect(priNoRes._canvas.width).to.equal(1920);
+        expect(priNoRes._canvas.height).to.equal(1080);
+    });
+
+    it('should remap async queues, close VideoFrames, preserve serverScreenId, and guard WebRTC/port indices on 3-monitor removeScreen and dispose', async function () {
+        const primary = makePrimaryRFB(1920, 1080);
+        primary._resizeSession = true;
+        primary._updateConnectionState('connected');
+        const sec1 = makeSecondaryRFB(1280, 720);
+        const sec2 = makeSecondaryRFB(1600, 900);
+        sec1.attachSecondaryDisplay(null);
+        sec2.attachSecondaryDisplay(null);
+        for (let i = 0; i < 6; i++) await nextTick();
+
+        // Assign serverScreenIds [0x3b, 0x249, 0x24a]
+        const ext3 = [
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+            (4800 >> 8) & 0xff, 4800 & 0xff, (1080 >> 8) & 0xff, 1080 & 0xff,
+            0xff, 0xff, 0xfe, 0xcc, 0x03, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x3b, 0x00, 0x00, 0x00, 0x00, (1920 >> 8) & 0xff, 1920 & 0xff, (1080 >> 8) & 0xff, 1080 & 0xff, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x02, 0x49, (1920 >> 8) & 0xff, 1920 & 0xff, 0x00, 0x00, (1280 >> 8) & 0xff, 1280 & 0xff, (720 >> 8) & 0xff, 720 & 0xff, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x02, 0x4a, (3200 >> 8) & 0xff, 3200 & 0xff, 0x00, 0x00, (1600 >> 8) & 0xff, 1600 & 0xff, (900 >> 8) & 0xff, 900 & 0xff, 0x00, 0x00, 0x00, 0x00,
+        ];
+        primary._sock._websocket._receiveData(new Uint8Array(ext3));
+        clock.tick(600);
+        expect(primary._display.screens[1].serverScreenId).to.equal(0x249);
+        expect(primary._display.screens[2].serverScreenId).to.equal(0x24a);
+
+        // Queue a rect + VideoFrames across screens 1 and 2 before removing screen 1
+        let closed1 = 0;
+        let closed2 = 0;
+        const vf1 = { displayWidth: 100, displayHeight: 100, codedWidth: 100, codedHeight: 100, close() { closed1++; } };
+        const vf2 = { displayWidth: 100, displayHeight: 100, codedWidth: 100, codedHeight: 100, close() { closed2++; } };
+        primary._display.videoFrameRect(1, vf1, 10, 1930, 10, 100, 100);
+        primary._display.videoFrameRect(2, vf2, 10, 3210, 10, 100, 100);
+        primary._display._webrtcRelayQueue.set(2, [{ webrtc: { kind: 1, screenId: 2, payload: 'stale' } }]);
+
+        const setDesktopSizeSpy = sinon.spy(RFB.messages, 'setDesktopSize');
+        try {
+            sec1.disconnect(true);
+            for (let i = 0; i < 6; i++) await nextTick();
+            // Removed screen 1's VideoFrame must be closed; screen 2's VideoFrame must be remapped to screenIndex=1
+            expect(closed1).to.equal(1);
+            expect(closed2).to.equal(0);
+            const qFrame = primary._display._asyncFrameQueue.find(f => f[0] === 10);
+            expect(qFrame[2].length).to.equal(2);
+            expect(qFrame[2][1].screenId).to.equal(1);
+            expect(qFrame[2][1].screenLocations[0].screenIndex).to.equal(1);
+            // Stale WebRTC relay queue for shifted index discarded
+            expect(primary._display._webrtcRelayQueue.has(1)).to.equal(false);
+            // Sec2 must keep its RandR ID 0x24a rather than stealing closed Sec1's 0x249!
+            expect(setDesktopSizeSpy.calledOnce).to.equal(true);
+            expect(setDesktopSizeSpy.firstCall.args[1].screens.map(s => s.serverScreenId)).to.deep.equal([0x3b, 0x24a]);
+        } finally {
+            setDesktopSizeSpy.restore();
+        }
+
+        // Secondary rejects stale WebRTC signal for mismatched screenId
+        const routeSpy = sinon.spy(sec2._webrtc, '_routeWebRTCSignal');
+        sec2._webrtc._onRelayedWebRTCSignal(1, 2, 'stale-sdp');
+        expect(routeSpy.calledOnce).to.equal(false);
+        routeSpy.restore();
+
+        // Display.dispose() drains _syncFrameQueue and closes VideoFrames/ImageBitmaps
+        let syncVfClosed = 0;
+        let syncBmpClosed = 0;
+        sec2._display._syncFrameQueue.push(
+            { type: 'video_frame', frame: { close() { syncVfClosed++; } }, screenLocations: [{ x: 0, y: 0 }] },
+            { type: 'bitmap', img: { close() { syncBmpClosed++; } }, screenLocations: [{ x: 0, y: 0 }] }
+        );
+        sec2.disconnect(false);
+        expect(syncVfClosed).to.equal(1);
+        expect(syncBmpClosed).to.equal(1);
+        expect(sec2._display._syncFrameQueue.length).to.equal(0);
+        try { vf2.close(); } catch (e) {}
+    });
+
+    it('should avoid multi-primary BroadcastChannel storms, survive secondary F5 reload, preserve layout on restart register, handle partial popup block, and isolate sessions', function () {
+        const mmCanvas = document.getElementById('noVNC_multiMonitorWidget');
+        mmCanvas.width = 600;
+        mmCanvas.height = 400;
+
+        for (const [key, val] of [
+            ['host', '127.0.0.1'],
+            ['port', '8444'],
+            ['path', 'sessionA'],
+            ['encrypt', true],
+            ['resize', 'remote'],
+            ['reconnect', false],
+        ]) {
+            const el = document.getElementById('noVNC_setting_' + key);
+            if (typeof val === 'boolean') {
+                el.type = 'checkbox';
+                delete el.options;
+            } else if (key === 'resize') {
+                el.options = [{ value: 'off' }, { value: 'scale' }, { value: 'remote' }];
+            } else {
+                delete el.options;
+            }
+            UI.forceSetting(key, val, false);
+        }
+
+        // 1. Cross-session isolation in localStorage
+        const keyA = UI._getDesiredSecondariesKey();
+        UI.forceSetting('path', 'sessionB', false);
+        const keyB = UI._getDesiredSecondariesKey();
+        expect(keyA).to.not.equal(keyB);
+        UI.forceSetting('path', 'sessionA', false);
+
+        // 2. Two primary tabs do NOT ping-pong when secondary is already confirmed on Primary 2
+        const primary1 = makePrimaryRFB(1920, 1080);
+        UI.rfb = primary1;
+        UI._initDiscoveryChannel();
+        const rebroadcastSpy = sinon.spy(primary1, 'rebroadcastPrimaryConnected');
+        const ch = new BroadcastChannel(primary1.connectionID);
+        ch.postMessage({
+            eventType: 'secondary_alive',
+            windowId: 'win-on-p2',
+            screenID: 'sec-on-p2',
+            primaryScreenID: 'some-other-primary-id',
+            targetBounds: { left: 1920, top: 0, width: 1280, height: 720 },
+        });
+        expect(rebroadcastSpy.calledOnce).to.equal(false);
+        rebroadcastSpy.restore();
+
+        // 3. Secondary F5 reload grace: secondaryclosed followed by secondary_alive within 150ms preserves window & layout
+        const fakeWin = { closed: false };
+        UI.displayWindows.set('win-reload', fakeWin);
+        UI.savedMonitorLayout = new Map([['primary', { x: 1280, y: 0 }], ['win-reload', { x: 0, y: 0 }]]);
+        UI._persistSavedMonitorLayout();
+        ch.postMessage({ eventType: 'secondaryclosed', windowId: 'win-reload' });
+        clock.tick(50);
+        ch.postMessage({
+            eventType: 'secondary_alive',
+            windowId: 'win-reload',
+            screenID: 'sec-reloaded',
+            primaryScreenID: primary1._display.screenID,
+        });
+        clock.tick(200);
+        expect(UI.displayWindows.has('win-reload')).to.equal(true);
+        expect(UI.savedMonitorLayout.has('win-reload')).to.equal(true);
+        ch.close();
+
+        // 4. Browser restart register after Primary is connected restores custom layout
+        primary1.addEventListener('screenregistered', UI.screenRegistered);
+        UI.savedMonitorLayout = new Map([['primary', { x: 1280, y: 0 }], ['win-restored', { x: 0, y: 0 }]]);
+        UI.registeredWindows = new Map([['primary', 'primary']]);
+        const secNew = makeSecondaryRFB(1280, 720);
+        setTestSearch('?windowId=win-restored');
+        secNew.attachSecondaryDisplay(null);
+        setTestSearch('');
+        expect(primary1._display.screens[0].x).to.equal(1280);
+        expect(primary1._display.screens[1].x).to.equal(0);
+
+        // 5. Partial popup block during _restoreDesiredSecondaryMonitors preserves desired count = 2
+        const origOpen = window.open;
+        let openAttempt = 0;
+        window.open = () => {
+            openAttempt++;
+            return openAttempt === 1 ? { closed: false } : null;
+        };
+        try {
+            const opened = UI._restoreDesiredSecondaryMonitors({
+                count: 2,
+                windows: [
+                    { windowId: 'old-1', targetBounds: { left: 1920, top: 0, width: 1280, height: 720 } },
+                    { windowId: 'old-2', targetBounds: { left: 3200, top: 0, width: 1280, height: 720 } },
+                ],
+                layout: { primary: { x: 0, y: 0 }, 'old-1': { x: 1920, y: 0 }, 'old-2': { x: 3200, y: 0 } },
+            });
+            expect(opened).to.equal(1);
+            expect(UI._loadDesiredSecondaries().count).to.equal(2);
+        } finally {
+            window.open = origOpen;
+        }
+
+        // 6. _largestFreeRectOnScreen keeps identical free rect when 4 surrounding obstacles occur
+        const freeRes = UI._largestFreeRectOnScreen(
+            { left: 0, top: 0, width: 2000, height: 1200 },
+            [
+                { left: 0, top: 0, width: 600, height: 1200 },
+                { left: 1400, top: 0, width: 600, height: 1200 },
+                { left: 0, top: 0, width: 2000, height: 300 },
+                { left: 0, top: 900, width: 2000, height: 300 },
+            ],
+            false
+        );
+        expect(freeRes.rect).to.deep.equal({ left: 600, top: 300, width: 800, height: 600 });
     });
 });

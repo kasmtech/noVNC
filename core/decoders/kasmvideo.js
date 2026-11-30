@@ -167,6 +167,10 @@ export default class KasmVideoDecoder {
         if (screenId !== 0) {
             const targetScreen = this._display._screens[screenId];
             if (targetScreen?.encodedFramePort) {
+                if (this._decoders.has(screenId)) {
+                    try { this._decoders.get(screenId).decoder.close(); } catch (e) {}
+                    this._decoders.delete(screenId);
+                }
                 const buffer = dataArr.buffer.slice(
                     dataArr.byteOffset, dataArr.byteOffset + dataArr.byteLength);
                 // Translate from global VNC framebuffer coordinates to screen-local coordinates.
@@ -327,9 +331,6 @@ export default class KasmVideoDecoder {
             try { screen.decoder.close(); } catch (e) {}
         }
         this._decoders.clear();
-
-        for (let timestamp of this._timestampMap.keys()) {
-            this._timestampMap.delete(timestamp);
-        }
+        this._timestampMap.clear();
     }
 }

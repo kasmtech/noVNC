@@ -34,6 +34,12 @@ import interact from '@interactjs/interact';
 import "core-js/stable";
 import "regenerator-runtime/runtime";
 import * as Log from '../core/util/logging.js';
+import {
+    deriveConnectionID,
+    normalizeWaylandRect,
+    compactMonitorRects,
+    computeMonitorBounds,
+} from '../core/util/multi-monitor.js';
 import _, { l10n } from './localization.js';
 import { isTouchDevice, isSafari, hasScrollbarGutter, dragThreshold, supportsBinaryClipboard, isFirefox, isWindows, isIOS, supportsPointerLock, supportsKeyboardLock }
     from '../core/util/browser.js';
@@ -111,6 +117,8 @@ const UI = {
     _discoveryChannelCtor: null,
     _boundHandleDiscoveryMessage: null,
     _probedSecondaries: new Map(),
+    _pendingSecondaryCloseTimers: new Map(),
+    _pendingAutoconnectTimer: null,
     _unloadingPrimary: false,
     SAVED_DESIRED_SECONDARIES_KEY: 'kasmvnc_saved_desired_secondaries',
     STATS_INTERVAL_MS: 5000,
@@ -226,10 +234,32 @@ const UI = {
 
         document.documentElement.classList.remove("noVNC_loading");
 
+        UI._initDiscoveryChannel();
+        UI._probeOpenSecondaries();
+
         let autoconnect = WebUtil.getConfigVar('autoconnect', true);
         if (autoconnect === 'true' || autoconnect == '1') {
             autoconnect = true;
-            UI.connect();
+            const desired = UI._loadDesiredSecondaries();
+            const hasSavedSessionLayout = (() => {
+                try {
+                    return Boolean(window.sessionStorage && window.sessionStorage.getItem(UI.SAVED_MONITOR_LAYOUT_KEY));
+                } catch (e) {
+                    return false;
+                }
+            })();
+            if (UI.supportsMultiMonitor && UI._probedSecondaries.size === 0 &&
+                (desired.count > 0 || hasSavedSessionLayout)) {
+                clearTimeout(UI._pendingAutoconnectTimer);
+                UI._pendingAutoconnectTimer = setTimeout(() => {
+                    UI._pendingAutoconnectTimer = null;
+                    if (typeof UI.rfb === 'undefined') {
+                        UI.connect();
+                    }
+                }, 60);
+            } else {
+                UI.connect();
+            }
         } else {
             autoconnect = false;
         }
@@ -255,9 +285,6 @@ const UI = {
             }
         });
 
-        UI._initDiscoveryChannel();
-        UI._probeOpenSecondaries();
-
         window.addEventListener("beforeunload", (e) => {
             // Clean up secondary display connection before window closes
             const urlParams = new URLSearchParams(window.location.search);
@@ -266,20 +293,29 @@ const UI = {
             if (UI.rfb && windowId) {
                 // This is a secondary display - unregister it without disconnecting main session
                 UI.rfb._unregisterSecondaryDisplay();
-            } else if (!windowId) {
-                UI._unloadingPrimary = true;
             }
         });
 
-        window.addEventListener("unload", (e) => {
-            // Only disconnect main window (without windowId parameter)
+        const handlePrimaryUnload = () => {
             const urlParams = new URLSearchParams(window.location.search);
             const windowId = urlParams.get('windowId');
-
-            if (UI.rfb && !windowId) {
+            if (!windowId) {
                 UI._unloadingPrimary = true;
-                UI.disconnect();
+                for (const timer of UI._pendingSecondaryCloseTimers.values()) {
+                    clearTimeout(timer);
+                }
+                UI._pendingSecondaryCloseTimers.clear();
+                if (UI.rfb) {
+                    UI.disconnect();
+                }
             }
+        };
+        window.addEventListener("pagehide", handlePrimaryUnload);
+        window.addEventListener("unload", handlePrimaryUnload);
+        window.addEventListener("pageshow", () => {
+            UI._unloadingPrimary = false;
+            UI._initDiscoveryChannel();
+            UI._probeOpenSecondaries();
         });
 
         return Promise.resolve(UI.rfb);
@@ -1637,6 +1673,7 @@ const UI = {
         UI.closePowerPanel();
         UI.closeClipboardPanel();
         UI.closeExtraKeys();
+        UI.closeDisplays();
     },
 
 /* ------^-------
@@ -2024,6 +2061,8 @@ const UI = {
         }
         url += '/' + path;
 
+        clearTimeout(UI._pendingAutoconnectTimer);
+        UI._pendingAutoconnectTimer = null;
         UI._unloadingPrimary = false;
         UI._initDiscoveryChannel();
         UI._loadSavedMonitorLayout();
@@ -2060,10 +2099,11 @@ const UI = {
         let openSecondaryCount = openSecondaryIds.size;
 
         const desired = UI._loadDesiredSecondaries();
-        if (openSecondaryCount > 0 && UI.savedMonitorLayout.size <= 1 && desired.layout && desired.layout.primary) {
+        if (openSecondaryCount > 0 && UI.savedMonitorLayout.size <= 1 && desired.layout && desired.layout.primary &&
+            Number.isFinite(desired.layout.primary.x) && Number.isFinite(desired.layout.primary.y)) {
             const seeded = new Map([['primary', { x: desired.layout.primary.x, y: desired.layout.primary.y }]]);
             for (const openId of openSecondaryIds) {
-                const entry = desired.layout[openId];
+                const entry = Object.hasOwn(desired.layout, openId) ? desired.layout[openId] : null;
                 if (entry && Number.isFinite(entry.x) && Number.isFinite(entry.y)) {
                     seeded.set(openId, { x: entry.x, y: entry.y });
                 }
@@ -2089,10 +2129,6 @@ const UI = {
         let savedSecondaryCount = Math.max(0, UI.savedMonitorLayout.size - 1);
         if (openSecondaryCount === 0 && isExtended === false) {
             savedSecondaryCount = 0;
-            if (UI.savedMonitorLayout.size > 0) {
-                UI.savedMonitorLayout.clear();
-                UI._persistSavedMonitorLayout();
-            }
         }
         const expectedSecondaryScreens = Math.max(openSecondaryCount, savedSecondaryCount);
         UI.showControlInput('noVNC_displays_button')
@@ -2264,6 +2300,7 @@ const UI = {
         UI.updateVisualState('disconnecting');
 
         UI.stopKasmSessionTimeoutInterval(true);
+        UI.closeDisplays();
         UI.hideControlInput('noVNC_displays_button');
     },
 
@@ -2423,6 +2460,7 @@ const UI = {
         UI.rfb = undefined;
         UI.monitors = [];
         UI.sortedMonitors = [];
+        UI.closeDisplays();
 
         if (UI.shouldAutoReconnectDisconnect(e)) {
             UI.suppressDisconnectRx = true;
@@ -2836,6 +2874,9 @@ const UI = {
  * ==============*/
 
     _identify(e) {
+        if (!UI.rfb) {
+            return;
+        }
         UI.identify()
         UI.rfb.identify(UI.monitors)
     },
@@ -2868,6 +2909,9 @@ const UI = {
     },
 
     displaysRefresh() {
+        if (!UI.rfb) {
+            return;
+        }
         const rotation = UI.refreshRotation + 180;
         let screenPlan = UI.rfb.getScreenPlan();
         document.getElementById('noVNC_refreshMonitors_icon').style.transform = "rotate(" + rotation + "deg)"
@@ -2898,7 +2942,7 @@ const UI = {
                 UI._windowManagementPermissionState = status.state;
                 if (status.state === 'granted') {
                     UI._ensureScreenDetails();
-                } else if (status.state === 'denied') {
+                } else {
                     UI.screenDetails = null;
                 }
             };
@@ -2938,25 +2982,11 @@ const UI = {
             if (!win || win.closed) {
                 return null;
             }
-            let left = (typeof win.screenLeft === 'number') ? win.screenLeft : win.screenX;
-            let top = (typeof win.screenTop === 'number') ? win.screenTop : win.screenY;
+            const left = (typeof win.screenLeft === 'number') ? win.screenLeft : win.screenX;
+            const top = (typeof win.screenTop === 'number') ? win.screenTop : win.screenY;
             const width = win.outerWidth || win.innerWidth || 0;
             const height = win.outerHeight || win.innerHeight || 0;
-            if (!Number.isFinite(left) || !Number.isFinite(top) || width <= 0 || height <= 0) {
-                return null;
-            }
-            if (fallbackScreen) {
-                const fLeft = fallbackScreen.left ?? fallbackScreen.availLeft ?? 0;
-                const fTop = fallbackScreen.top ?? fallbackScreen.availTop ?? 0;
-                const fRight = fLeft + (fallbackScreen.width || fallbackScreen.availWidth || 0);
-                const fBottom = fTop + (fallbackScreen.height || fallbackScreen.availHeight || 0);
-                if (fRight > fLeft && fBottom > fTop &&
-                    (left + width <= fLeft || left >= fRight || top + height <= fTop || top >= fBottom)) {
-                    left = (fallbackScreen.availLeft ?? fLeft) + left;
-                    top = (fallbackScreen.availTop ?? fTop) + top;
-                }
-            }
-            return { left, top, width, height };
+            return normalizeWaylandRect(left, top, width, height, fallbackScreen);
         } catch (e) {
             return null;
         }
@@ -2964,6 +2994,7 @@ const UI = {
 
     _getOpenWindowRects(details = null) {
         const rects = [];
+        const seenIds = new Set(['primary']);
         const primaryFallback = (details && details.currentScreen) ||
             (typeof window !== 'undefined' ? window.screen : null);
         const primaryRect = UI._getWindowRect(window, primaryFallback);
@@ -2979,18 +3010,21 @@ const UI = {
                 UI.windowTargetBounds.delete(winId);
                 continue;
             }
+            seenIds.add(winId);
             let winScreen = null;
             try { winScreen = win.screen || null; } catch (e) {}
-            let rect = UI._getWindowRect(win, winScreen);
             const tb = UI.windowTargetBounds.get(winId);
+            let rect = UI._getWindowRect(win, winScreen);
             if (tb) {
                 let rawZero = false;
                 try {
                     const rl = (typeof win.screenLeft === 'number') ? win.screenLeft : win.screenX;
                     const rt = (typeof win.screenTop === 'number') ? win.screenTop : win.screenY;
-                    rawZero = (rl === 0 && rt === 0 && (tb.left !== 0 || tb.top !== 0));
+                    const wsLeft = winScreen ? (winScreen.left ?? winScreen.availLeft ?? 0) : 0;
+                    const wsTop = winScreen ? (winScreen.top ?? winScreen.availTop ?? 0) : 0;
+                    rawZero = (rl === 0 && rt === 0 && wsLeft === 0 && wsTop === 0 && (tb.left !== 0 || tb.top !== 0));
                 } catch (e) {}
-                if (!rect || (rawZero && rect.left === 0 && rect.top === 0)) {
+                if (!rect || rawZero) {
                     rect = {
                         left: tb.left,
                         top: tb.top,
@@ -3001,6 +3035,15 @@ const UI = {
             }
             if (rect) {
                 rects.push(rect);
+            }
+        }
+        for (const [winId, probed] of UI._probedSecondaries.entries()) {
+            if (seenIds.has(winId)) {
+                continue;
+            }
+            const tb = (probed && probed.targetBounds) || UI.windowTargetBounds.get(winId);
+            if (tb && Number.isFinite(tb.left) && Number.isFinite(tb.top) && tb.width > 0 && tb.height > 0) {
+                rects.push({ left: tb.left, top: tb.top, width: tb.width, height: tb.height });
             }
         }
         return rects;
@@ -3058,8 +3101,15 @@ const UI = {
             free = next.filter((a, idx) =>
                 (a.right - a.left) > 0 &&
                 (a.bottom - a.top) > 0 &&
-                !next.some((b, j) => idx !== j &&
-                    b.left <= a.left && b.top <= a.top && b.right >= a.right && b.bottom >= a.bottom)
+                !next.some((b, j) => {
+                    if (idx === j) {
+                        return false;
+                    }
+                    if (b.left === a.left && b.top === a.top && b.right === a.right && b.bottom === a.bottom) {
+                        return j < idx;
+                    }
+                    return b.left <= a.left && b.top <= a.top && b.right >= a.right && b.bottom >= a.bottom;
+                })
             );
         }
 
@@ -3141,10 +3191,14 @@ const UI = {
             const nonCurrent = candidates.filter(c => !c.isCurrentScreen);
             if (nonCurrent.length > 0) {
                 nonCurrent.sort((a, b) => a.obstacleCount - b.obstacleCount);
-                target = nonCurrent[0];
-            } else if (details && details.screens) {
-                const rrIndex = UI.increaseCurrentDisplay(details);
-                target = candidates.find(c => c.index === rrIndex) || candidates[0];
+                const minObs = nonCurrent[0].obstacleCount;
+                const tied = nonCurrent.filter(c => c.obstacleCount === minObs);
+                if (tied.length > 1 && details && details.screens) {
+                    const rrIndex = UI.increaseCurrentDisplay(details);
+                    target = tied.find(c => c.index === rrIndex) || tied[0];
+                } else {
+                    target = nonCurrent[0];
+                }
             }
         }
         const S = target.screenRect;
@@ -3182,10 +3236,13 @@ const UI = {
         const auto_placement = autoPlacementEl ? autoPlacementEl.checked : true;
 
         let details = UI.screenDetails;
-        if (auto_placement && !details && 'getScreenDetails' in window) {
+        let didAwaitPermission = false;
+        if (auto_placement && !details && 'getScreenDetails' in window &&
+            window.screen && window.screen.isExtended) {
             if (UI._windowManagementPermissionState === 'denied') {
                 UI.showStatus('Allow the browser Window Management permission for this site to move new displays to other monitors automatically.', 'info', 4000);
             } else {
+                didAwaitPermission = true;
                 details = await UI._ensureScreenDetails();
             }
         }
@@ -3213,8 +3270,10 @@ const UI = {
                     height: Math.max(240, Math.round(bounds.height))
                 });
             }
-        } else if (details) {
+        } else if (didAwaitPermission && details) {
             UI.showStatus('Permission granted — click Add Monitor again to open the secondary display.', 'info', 4000);
+        } else {
+            UI.showStatus('Pop-up blocked — allow pop-ups for this site to open secondary displays.', 'warn', 4000);
         }
     },
 
@@ -3391,29 +3450,7 @@ const UI = {
     },
 
     removeSpaces() {
-        const monitors = UI.sortedMonitors
-        let prev = monitors[0]
-        if (monitors.length > 1) {
-            for (var i = 1; i < monitors.length; i++) {
-                var a = monitors[i];
-                let prevStart = prev.x + prev.w
-                let prevStartTop = prev.y + prev.h
-                if (a.x > prevStart) {
-                    a.x = prevStart
-                }
-                if (a.x < prevStart) {
-                    if (a.y < prevStartTop) {
-                        a.x = prevStart
-                    }
-                }
-                if (a.y > prevStartTop) {
-                    if (a.x <= prevStart) {
-                        a.y = prevStartTop
-                    }
-                }
-                prev = monitors[i]
-            }
-        }
+        compactMonitorRects(UI.sortedMonitors);
     },
 
     rect(ctx, x, y, w, h) {
@@ -3461,41 +3498,12 @@ const UI = {
 
     getSizes(monitors) {
         const { canvasWidth, canvasHeight } = UI.multiMonitorSettings();
-
-        let top = monitors[0].y;
-        let left = monitors[0].x;
-        let width = monitors[0].w;
-        let height = monitors[0].h;
-        for (var i = 0; i < monitors.length; i++) {
-            var m = monitors[i];
-            if (m.x < left) {
-                left = m.x
-            }
-            if (m.y < top) {
-                top = m.y
-            }
-            if(m.x + m.w > width) {
-                width = m.x + m.w
-            }
-            if(m.y + m.h > height) {
-                height = m.y + m.h
-            }
-        }
-        const startLeft = ((canvasWidth - width - left) / 2);
-        const startTop = ((canvasHeight - height - top) / 2);
-
-        return { top, left, width, height, startLeft, startTop }
+        return computeMonitorBounds(monitors, canvasWidth, canvasHeight);
     },
 
     _getConnectionID() {
-        try {
-            const href = (typeof window !== 'undefined' && window.location && window.location.href) ? window.location.href : '';
-            const base = href.split('?')[0];
-            const match = base.match(/^(.+)(\/)/);
-            return match ? match[0] : base;
-        } catch (e) {
-            return '';
-        }
+        const href = (typeof window !== 'undefined' && window.location && window.location.href) ? window.location.href : '';
+        return deriveConnectionID(href);
     },
 
     _initDiscoveryChannel() {
@@ -3536,15 +3544,48 @@ const UI = {
         } catch (e) {}
     },
 
+    _readScopeSetting(name) {
+        try {
+            const el = (typeof document !== 'undefined') ? document.getElementById('noVNC_setting_' + name) : null;
+            if (!el) {
+                return '';
+            }
+            return String(UI.getSetting(name) || '');
+        } catch (e) {
+            return '';
+        }
+    },
+
+    _getDesiredSecondariesKey() {
+        const connId = UI._getConnectionID();
+        const host = UI._readScopeSetting('host');
+        const port = UI._readScopeSetting('port');
+        const path = UI._readScopeSetting('path');
+        const scope = (host || port || path) ? `${host}:${port}/${path}` : 'default';
+        return `${UI.SAVED_DESIRED_SECONDARIES_KEY}:${connId}|${scope}`;
+    },
+
+    _isSafeWindowKey(key) {
+        return typeof key === 'string' && key.length > 0 &&
+            key !== 'primary' && key !== '__proto__' &&
+            key !== 'constructor' && key !== 'prototype';
+    },
+
     _handleDiscoveryMessage(event) {
         if (!event || !event.data || typeof event.data !== 'object') {
             return;
         }
         const data = event.data;
-        if (data.eventType === 'secondary_alive' && data.windowId) {
+        if (data.eventType === 'secondary_alive' && UI._isSafeWindowKey(data.windowId)) {
+            const pendingClose = UI._pendingSecondaryCloseTimers.get(data.windowId);
+            if (pendingClose) {
+                clearTimeout(pendingClose);
+                UI._pendingSecondaryCloseTimers.delete(data.windowId);
+            }
             UI._probedSecondaries.set(data.windowId, {
                 windowId: data.windowId,
                 screenID: data.screenID || null,
+                primaryScreenID: data.primaryScreenID || null,
                 targetBounds: data.targetBounds || null,
                 lastSeenAt: Date.now(),
             });
@@ -3555,7 +3596,11 @@ const UI = {
                 Number.isFinite(data.targetBounds.height) && data.targetBounds.height > 0) {
                 UI.windowTargetBounds.set(data.windowId, data.targetBounds);
             }
-            if (UI.rfb && UI.rfb._rfbConnectionState !== 'disconnected') {
+            if (UI.rfb && (UI.rfb._rfbConnectionState === 'connected' || UI.rfb._rfbConnectionState === 'connecting')) {
+                const thisPrimaryId = UI.rfb._display ? UI.rfb._display.screenID : null;
+                if (data.primaryScreenID && thisPrimaryId && data.primaryScreenID !== thisPrimaryId) {
+                    return;
+                }
                 if (typeof UI.rfb.expectSecondaryScreens === 'function') {
                     const openIds = new Set(Array.from(UI.displayWindows.keys()).filter(id => id !== 'primary'));
                     for (const id of UI._probedSecondaries.keys()) {
@@ -3566,24 +3611,50 @@ const UI = {
                 const alreadyAttached = data.screenID &&
                     UI.rfb._display &&
                     UI.rfb._display.screens.some(s => s.screenID === data.screenID);
-                if (!alreadyAttached && typeof UI.rfb.rebroadcastPrimaryConnected === 'function') {
+                let alreadyRegisteredWin = false;
+                if (!alreadyAttached && UI.rfb._display) {
+                    for (const [sid, wid] of UI.registeredWindows.entries()) {
+                        if (wid === data.windowId && UI.rfb._display.screens.some(s => s.screenID === sid)) {
+                            alreadyRegisteredWin = true;
+                            break;
+                        }
+                    }
+                }
+                if (!alreadyAttached && !alreadyRegisteredWin &&
+                    typeof UI.rfb.rebroadcastPrimaryConnected === 'function') {
                     UI.rfb.rebroadcastPrimaryConnected();
                 }
             }
-        } else if (data.eventType === 'secondaryclosed' && data.windowId) {
+        } else if (data.eventType === 'secondaryclosed' && UI._isSafeWindowKey(data.windowId)) {
             if (UI._unloadingPrimary) {
                 return;
             }
-            UI._probedSecondaries.delete(data.windowId);
-            UI.displayWindows.delete(data.windowId);
-            UI.windowTargetBounds.delete(data.windowId);
-            if (UI.savedMonitorLayout.delete(data.windowId)) {
-                if (UI.savedMonitorLayout.size <= 1) {
-                    UI.savedMonitorLayout.clear();
-                }
-                UI._persistSavedMonitorLayout();
+            const winId = data.windowId;
+            const prevTimer = UI._pendingSecondaryCloseTimers.get(winId);
+            if (prevTimer) {
+                clearTimeout(prevTimer);
             }
-            UI._removeWindowFromDesiredSecondaries(data.windowId);
+            const timer = setTimeout(() => {
+                UI._pendingSecondaryCloseTimers.delete(winId);
+                if (UI._unloadingPrimary) {
+                    return;
+                }
+                const win = UI.displayWindows.get(winId);
+                if (win && !win.closed) {
+                    return;
+                }
+                UI._probedSecondaries.delete(winId);
+                UI.displayWindows.delete(winId);
+                UI.windowTargetBounds.delete(winId);
+                if (UI.savedMonitorLayout.delete(winId)) {
+                    if (UI.savedMonitorLayout.size <= 1) {
+                        UI.savedMonitorLayout.clear();
+                    }
+                    UI._persistSavedMonitorLayout();
+                }
+                UI._removeWindowFromDesiredSecondaries(winId);
+            }, 150);
+            UI._pendingSecondaryCloseTimers.set(winId, timer);
         }
     },
 
@@ -3593,7 +3664,7 @@ const UI = {
             if (typeof window === 'undefined' || !window.localStorage) {
                 return empty;
             }
-            const raw = window.localStorage.getItem(UI.SAVED_DESIRED_SECONDARIES_KEY);
+            const raw = window.localStorage.getItem(UI._getDesiredSecondariesKey());
             if (!raw) {
                 return empty;
             }
@@ -3603,7 +3674,7 @@ const UI = {
             }
             const windows = Array.isArray(parsed.windows)
                 ? parsed.windows
-                    .filter(w => w && typeof w.windowId === 'string' && w.windowId.length > 0)
+                    .filter(w => w && UI._isSafeWindowKey(w.windowId))
                     .map(w => ({
                         windowId: w.windowId,
                         targetBounds: (w.targetBounds &&
@@ -3620,7 +3691,9 @@ const UI = {
                             : null,
                     }))
                 : [];
-            const layout = (parsed.layout && typeof parsed.layout === 'object') ? parsed.layout : null;
+            const layout = (parsed.layout && typeof parsed.layout === 'object' && !Array.isArray(parsed.layout))
+                ? parsed.layout
+                : null;
             return { count: parsed.count, windows, layout };
         } catch (e) {
             return empty;
@@ -3632,16 +3705,17 @@ const UI = {
             if (typeof window === 'undefined' || !window.localStorage) {
                 return;
             }
+            const key = UI._getDesiredSecondariesKey();
             if (!data || !Number.isInteger(data.count) || data.count <= 0) {
-                window.localStorage.removeItem(UI.SAVED_DESIRED_SECONDARIES_KEY);
+                window.localStorage.removeItem(key);
             } else {
-                window.localStorage.setItem(UI.SAVED_DESIRED_SECONDARIES_KEY, JSON.stringify(data));
+                window.localStorage.setItem(key, JSON.stringify(data));
             }
         } catch (e) {}
     },
 
     _removeWindowFromDesiredSecondaries(windowId) {
-        if (!windowId) {
+        if (!UI._isSafeWindowKey(windowId)) {
             return;
         }
         const desired = UI._loadDesiredSecondaries();
@@ -3650,17 +3724,23 @@ const UI = {
         }
         const beforeLen = desired.windows.length;
         const filtered = desired.windows.filter(w => w.windowId !== windowId);
+        const removedFromList = beforeLen - filtered.length;
         let nextCount = desired.count;
-        if (filtered.length !== beforeLen) {
-            nextCount = filtered.length;
+        if (removedFromList > 0) {
+            nextCount = Math.max(0, desired.count - removedFromList);
         } else if (beforeLen === 0) {
             nextCount = Math.max(0, desired.count - 1);
         } else {
             return;
         }
-        let nextLayout = desired.layout ? { ...desired.layout } : null;
-        if (nextLayout) {
-            delete nextLayout[windowId];
+        let nextLayout = null;
+        if (desired.layout) {
+            nextLayout = {};
+            for (const [k, v] of Object.entries(desired.layout)) {
+                if (k !== windowId && (k === 'primary' || UI._isSafeWindowKey(k))) {
+                    nextLayout[k] = v;
+                }
+            }
             if (Object.keys(nextLayout).length <= 1) {
                 nextLayout = null;
             }
@@ -3785,6 +3865,7 @@ const UI = {
         }
 
         let openedCount = 0;
+        let blocked = false;
         for (let i = 0; i < desired.count; i++) {
             const savedWin = (Array.isArray(desired.windows) && desired.windows[i]) ? desired.windows[i] : null;
             const newWindowId = uuidv4();
@@ -3802,9 +3883,8 @@ const UI = {
             const url = UI._buildSecondaryUrl(newWindowId, autoPlacement ? bounds : null, true);
             const win = window.open(url, '_blank', features);
             if (!win) {
-                if (i === 0) {
-                    UI.showStatus('Pop-up blocked — allow pop-ups or use Displays -> Add Monitor to restore secondary display.', 'info', 4000);
-                }
+                blocked = true;
+                UI.showStatus('Pop-up blocked — allow pop-ups or use Displays -> Add Monitor to restore secondary display.', 'warn', 4000);
                 break;
             }
             openedCount++;
@@ -3821,9 +3901,9 @@ const UI = {
             } else {
                 restoredWindows.push({ windowId: newWindowId, targetBounds: null });
             }
-            if (savedWin && desired.layout && desired.layout[savedWin.windowId] && nextLayout.has('primary')) {
+            if (savedWin && desired.layout && Object.hasOwn(desired.layout, savedWin.windowId) && nextLayout.has('primary')) {
                 const pos = desired.layout[savedWin.windowId];
-                if (Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
+                if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
                     nextLayout.set(newWindowId, { x: pos.x, y: pos.y });
                 }
             }
@@ -3834,10 +3914,25 @@ const UI = {
                 UI.savedMonitorLayout = nextLayout;
                 UI._persistSavedMonitorLayout();
             }
+            const remainingWindows = blocked && Array.isArray(desired.windows)
+                ? desired.windows.slice(openedCount)
+                : [];
+            const mergedWindows = [...restoredWindows, ...remainingWindows];
+            const preservedCount = blocked
+                ? Math.max(desired.count, mergedWindows.length)
+                : restoredWindows.length;
+            let mergedLayoutObj = nextLayout.size > 1 ? Object.fromEntries(nextLayout.entries()) : null;
+            if (blocked && desired.layout && mergedLayoutObj) {
+                for (const rem of remainingWindows) {
+                    if (Object.hasOwn(desired.layout, rem.windowId)) {
+                        mergedLayoutObj[rem.windowId] = desired.layout[rem.windowId];
+                    }
+                }
+            }
             UI._writeDesiredSecondaries({
-                count: restoredWindows.length,
-                windows: restoredWindows,
-                layout: nextLayout.size > 1 ? Object.fromEntries(nextLayout.entries()) : desired.layout,
+                count: preservedCount,
+                windows: mergedWindows,
+                layout: mergedLayoutObj || desired.layout,
                 updatedAt: Date.now(),
             });
         }
@@ -3970,8 +4065,25 @@ const UI = {
         }
         if (UI.savedMonitorLayout.size <= 1) {
             UI.savedMonitorLayout.clear();
+        } else {
+            let minX = Number.MAX_SAFE_INTEGER;
+            let minY = Number.MAX_SAFE_INTEGER;
+            for (const pos of UI.savedMonitorLayout.values()) {
+                minX = Math.min(minX, pos.x);
+                minY = Math.min(minY, pos.y);
+            }
+            if (minX !== 0 || minY !== 0) {
+                for (const pos of UI.savedMonitorLayout.values()) {
+                    pos.x -= minX;
+                    pos.y -= minY;
+                }
+            }
         }
         UI._persistSavedMonitorLayout();
+        if (UI.rfb && !UI._restoringMonitorLayout) {
+            const screenPlan = UI.rfb.getScreenPlan();
+            UI._saveDesiredSecondariesFromPlan(screenPlan, UI.savedMonitorLayout);
+        }
     },
 
     _hasSavedLayoutForPlan(screenPlan) {
@@ -4991,21 +5103,77 @@ const UI = {
 
         const normDx = Math.abs(dx) / pWidth;
         const normDy = Math.abs(dy) / pHeight;
+        const existingRects = [];
+        for (let i = 0; i < screenPlan.screens.length; i++) {
+            if (i === current) {
+                continue;
+            }
+            const s = screenPlan.screens[i];
+            existingRects.push({
+                screen: s,
+                x: s.x,
+                y: s.y,
+                w: s.serverWidth,
+                h: s.serverHeight,
+            });
+        }
+
         let rawX;
         let rawY;
         if (normDx >= normDy) {
-            rawX = dx < 0 ? (minExX - secScreen.serverWidth) : maxExRight;
-            rawY = Math.abs(dy) < pHeight * 0.5
+            const desiredY = Math.abs(dy) < pHeight * 0.5
                 ? primaryScreen.y
                 : (primaryScreen.y + Math.round(dy * coordScale));
+            const targetMidY = desiredY + secScreen.serverHeight / 2;
+            let anchor = primaryScreen;
+            let bestDist = Infinity;
+            for (const item of existingRects) {
+                const s = item.screen;
+                const dY = targetMidY < s.y ? (s.y - targetMidY)
+                    : (targetMidY > s.y + s.serverHeight ? (targetMidY - (s.y + s.serverHeight)) : 0);
+                const edgeBias = dx < 0 ? s.x : -(s.x + s.serverWidth);
+                const score = dY * 10000 + edgeBias;
+                if (score < bestDist) {
+                    bestDist = score;
+                    anchor = s;
+                }
+            }
+            rawX = dx < 0 ? (anchor.x - secScreen.serverWidth) : (anchor.x + anchor.serverWidth);
+            rawY = Math.max(anchor.y - secScreen.serverHeight,
+                Math.min(anchor.y + anchor.serverHeight, desiredY));
         } else {
-            rawY = dy < 0 ? (minExY - secScreen.serverHeight) : maxExBottom;
-            rawX = Math.abs(dx) < pWidth * 0.5
+            const desiredX = Math.abs(dx) < pWidth * 0.5
                 ? primaryScreen.x
                 : (primaryScreen.x + Math.round(dx * coordScale));
+            const targetMidX = desiredX + secScreen.serverWidth / 2;
+            let anchor = primaryScreen;
+            let bestDist = Infinity;
+            for (const item of existingRects) {
+                const s = item.screen;
+                const dX = targetMidX < s.x ? (s.x - targetMidX)
+                    : (targetMidX > s.x + s.serverWidth ? (targetMidX - (s.x + s.serverWidth)) : 0);
+                const edgeBias = dy < 0 ? s.y : -(s.y + s.serverHeight);
+                const score = dX * 10000 + edgeBias;
+                if (score < bestDist) {
+                    bestDist = score;
+                    anchor = s;
+                }
+            }
+            rawY = dy < 0 ? (anchor.y - secScreen.serverHeight) : (anchor.y + anchor.serverHeight);
+            rawX = Math.max(anchor.x - secScreen.serverWidth,
+                Math.min(anchor.x + anchor.serverWidth, desiredX));
         }
-        secScreen.x = rawX;
-        secScreen.y = rawY;
+        const secRect = {
+            screen: secScreen,
+            x: rawX,
+            y: rawY,
+            w: secScreen.serverWidth,
+            h: secScreen.serverHeight,
+        };
+        const allRects = [...existingRects, secRect];
+        compactMonitorRects(allRects);
+        secScreen.x = Math.round(secRect.x);
+        secScreen.y = Math.round(secRect.y);
 
         let minX = Number.MAX_SAFE_INTEGER;
         let minY = Number.MAX_SAFE_INTEGER;
@@ -5030,11 +5198,12 @@ const UI = {
             const detail = e && e.detail ? e.detail : null;
             if (detail && detail.unregistered) {
                 UI._pruneSavedMonitorLayout();
-                UI._saveDesiredSecondariesFromPlan(UI.rfb.getScreenPlan());
             }
 
             let screenPlan = UI.rfb.getScreenPlan();
-            if (detail && detail.reattach && UI._hasSavedLayoutForPlan(screenPlan)) {
+            const hasSavedForDetail = detail && !detail.unregistered &&
+                (detail.reattach || (detail.windowId && UI.savedMonitorLayout.has(detail.windowId)));
+            if (hasSavedForDetail && UI._hasSavedLayoutForPlan(screenPlan)) {
                 const allSaved = UI._applySavedMonitorLayout(screenPlan);
                 const contiguous = UI._isMonitorLayoutContiguous(screenPlan);
                 const stillAwaitingMore =
@@ -5048,7 +5217,9 @@ const UI = {
                     } finally {
                         UI._restoringMonitorLayout = false;
                     }
-                    UI._saveDesiredSecondariesFromPlan(screenPlan, UI.savedMonitorLayout);
+                    if (!stillAwaitingMore) {
+                        UI._saveDesiredSecondariesFromPlan(screenPlan, UI.savedMonitorLayout);
+                    }
                 } else {
                     UI._restoringMonitorLayout = stillAwaitingMore;
                     try {

@@ -17,6 +17,7 @@ import { clientToElement } from './util/element.js';
 import { setCapture } from './util/events.js';
 import EventTargetMixin from './util/eventtarget.js';
 import Display, { MAX_FB_DIMENSION } from "./display.js";
+import { deriveConnectionID, validateDesktopLayout } from './util/multi-monitor.js';
 import Inflator from "./inflator.js";
 import Deflator from "./deflator.js";
 import Keyboard from "./input/keyboard.js";
@@ -127,6 +128,7 @@ export default class RFB extends EventTargetMixin {
             ? options.knownServerScreenIds.filter(id => typeof id === 'number' && Number.isFinite(id)).map(id => id >>> 0)
             : [];
         this._seededServerScreenIds = this._primaryServerScreenId !== null || this._knownServerScreenIds.length > 0;
+        this._reattachWindowDone = false;
         this._serverResizeReassertCount = 0;
         this._serverResizeReassertWindowStart = 0;
 
@@ -154,7 +156,9 @@ export default class RFB extends EventTargetMixin {
         this._supportsContinuousUpdates = false;
         this._enabledContinuousUpdates = false;
         this._supportsSetDesktopSize = false;
-        this._connectionID = window.location.href.split('?')[0].match(/^(.+)(\/)/)[0];
+        this._connectionID = deriveConnectionID(
+            typeof window !== 'undefined' && window.location ? window.location.href : ''
+        );
         this._screenFlags = 0;
         this._qemuExtKeyEventSupported = false;
 
@@ -399,16 +403,13 @@ export default class RFB extends EventTargetMixin {
     get connectionID() { return this._connectionID; }
 
     expectSecondaryScreens(count) {
-        if (!Number.isInteger(count) || count <= 0 || !this._isPrimaryDisplay) {
+        if (!Number.isInteger(count) || count <= 0 || !this._isPrimaryDisplay || this._reattachWindowDone) {
             return;
         }
-        if (!this._supportsSetDesktopSize ||
-            (this._expectedSecondaryScreens > 0 && (this._display.screens.length - 1) < count)) {
-            if (count > this._expectedSecondaryScreens) {
-                this._expectedSecondaryScreens = count;
-                if (this._supportsSetDesktopSize && (this._display.screens.length - 1) < this._expectedSecondaryScreens) {
-                    this._scheduleRemoteResize();
-                }
+        if ((this._display.screens.length - 1) < count && count > this._expectedSecondaryScreens) {
+            this._expectedSecondaryScreens = count;
+            if (this._rfbConnectionState === 'connected') {
+                this._scheduleRemoteResize();
             }
         }
     }
@@ -938,27 +939,37 @@ export default class RFB extends EventTargetMixin {
 
     applyScreenPlan(screenPlan) {
         if (this._isPrimaryDisplay) {
+            if (!screenPlan || !Array.isArray(screenPlan.screens)) {
+                throw new Error("Screen plan invalid, missing screens array.");
+            }
             let fullPlan = this._screenSize(undefined, this._resizeSession);
 
             //check plan for validity
             let minX = Number.MAX_SAFE_INTEGER, minY = Number.MAX_SAFE_INTEGER;
-            let numScreensFound = 0;
+            const seenIds = new Set();
 
             for (let i = 0; i < screenPlan.screens.length; i++) {
-                minX = Math.min(minX, screenPlan.screens[i].x);
-                minY = Math.min(minY, screenPlan.screens[i].y);
-                for (let z = 0; z < fullPlan.screens.length; z++) {
-                    if (screenPlan.screens[i].screenID === fullPlan.screens[z].screenID) {
-                        numScreensFound++;
-                    }
+                const s = screenPlan.screens[i];
+                if (!s || !Number.isFinite(s.x) || !Number.isFinite(s.y) ||
+                    s.x < 0 || s.y < 0 || s.x > 65535 || s.y > 65535) {
+                    throw new Error("Screen plan invalid, improper coordinates provided.");
                 }
+                if (!fullPlan.screens.some(fs => fs.screenID === s.screenID)) {
+                    throw new Error("Screen plan contained unregistered screen.");
+                }
+                if (seenIds.has(s.screenID)) {
+                    throw new Error("Screen plan contained duplicate screens.");
+                }
+                seenIds.add(s.screenID);
+                minX = Math.min(minX, s.x);
+                minY = Math.min(minY, s.y);
             }
             if (minX !== 0 || minY !== 0) {
                 throw new Error("Screen plan invalid, improper coordinates provided.");
             }
-            if (numScreensFound > fullPlan.screens.length) {
+            if (screenPlan.screens.length > fullPlan.screens.length) {
                 throw new Error("Screen plan contained more screens then there are registered.")
-            } else if (numScreensFound < fullPlan.screens.length) {
+            } else if (seenIds.size < fullPlan.screens.length) {
                 throw new Error("Screen plan contained fewer screens then there are registered.")
             }
 
@@ -1046,8 +1057,7 @@ export default class RFB extends EventTargetMixin {
 
                 if (this._resizeSession || (this._forcedResolutionX && this._forcedResolutionY)) {
                     this.dispatchEvent(new CustomEvent("screenregistered", {}));
-                    clearTimeout(this._resizeTimeout);
-                    this._resizeTimeout = setTimeout(this._requestRemoteResize.bind(this), 500);
+                    this._scheduleRemoteResize();
                 }
             }
 
@@ -1083,6 +1093,13 @@ export default class RFB extends EventTargetMixin {
 
     disconnect(notifyPrimary = true) {
         if (this._rfbConnectionState === 'disconnected' || this._rfbConnectionState === 'disconnecting') {
+            return;
+        }
+        if (this._rfbConnectionState === '') {
+            clearTimeout(this._connectTimer);
+            this._connectTimer = null;
+            this._disconnect();
+            this._rfbConnectionState = 'disconnected';
             return;
         }
         if (this._isPrimaryDisplay) {
@@ -1428,7 +1445,10 @@ export default class RFB extends EventTargetMixin {
 
         // Slight delay of the actual connection so that the caller has
         // time to set up callbacks
-        setTimeout(this._updateConnectionState.bind(this, 'connecting'));
+        this._connectTimer = setTimeout(() => {
+            this._connectTimer = null;
+            this._updateConnectionState('connecting');
+        });
     }
 
     _connect() {
@@ -1560,6 +1580,8 @@ export default class RFB extends EventTargetMixin {
         this._canvas.removeEventListener("focus", this._eventHandlers.handleFocusChange);
         window.removeEventListener('resize', this._eventHandlers.windowResize);
         window.removeEventListener('focus', this._eventHandlers.handleFocusChange);
+        window.removeEventListener('blur', this._eventHandlers.handleFocusChange);
+        window.removeEventListener('mouseover', this._eventHandlers.handleMouseOut);
         document.removeEventListener('visibilitychange', this._eventHandlers.handleVisibilityChange);
 
         this._keyboard.ungrab();
@@ -1596,12 +1618,16 @@ export default class RFB extends EventTargetMixin {
             this._controlChannel.close();
             this._controlChannel = null;
         }
+        clearTimeout(this._connectTimer);
+        this._connectTimer = null;
         clearTimeout(this._webrtcTimer);
         this._webrtcTimer = null;
         clearTimeout(this._forceFullFrameUpdateTimeout);
         this._forceFullFrameUpdateTimeout = null;
         clearTimeout(this._resizeTimeout);
+        this._resizeTimeout = null;
         clearTimeout(this._mouseMoveTimer);
+        this._mouseMoveTimer = null;
         window.localStorage.removeItem('lastWindow')
         Log.Debug("<< RFB.disconnect");
     }
@@ -1711,8 +1737,7 @@ export default class RFB extends EventTargetMixin {
 
             // In order to not send multiple requests before the browser-resize
             // is finished we wait 0.5 seconds before sending the request.
-            clearTimeout(this._resizeTimeout);
-            this._resizeTimeout = setTimeout(this._requestRemoteResize.bind(this), 500);
+            this._scheduleRemoteResize();
         }
     }
 
@@ -1777,6 +1802,25 @@ export default class RFB extends EventTargetMixin {
         }
 
         for (let i = 1; i < size.screens.length; i++) {
+            const s = size.screens[i];
+            if (typeof s.serverScreenId === 'number' && Number.isFinite(s.serverScreenId)) {
+                const existingId = s.serverScreenId >>> 0;
+                const knownOrPresent = knownIds.includes(existingId) ||
+                    rects.some(r => typeof r.id === 'number' && (r.id >>> 0) === existingId);
+                if (!usedIds.has(existingId) && knownOrPresent) {
+                    assignedIds[i] = existingId;
+                    usedIds.add(existingId);
+                    const rIdx = rects.findIndex(r => typeof r.id === 'number' && (r.id >>> 0) === existingId);
+                    if (rIdx >= 0) {
+                        usedRectIdx.add(rIdx);
+                        assignedFlags[i] = typeof rects[rIdx].flags === 'number' ? (rects[rIdx].flags >>> 0) : null;
+                    }
+                }
+            }
+        }
+
+        for (let i = 1; i < size.screens.length; i++) {
+            if (assignedIds[i] !== null) continue;
             const s = size.screens[i];
             for (let r = 0; r < rects.length; r++) {
                 if (usedRectIdx.has(r) || typeof rects[r].id !== 'number') continue;
@@ -1857,11 +1901,23 @@ export default class RFB extends EventTargetMixin {
         return true;
     }
 
+    _restoreSingleScreenFallback() {
+        if (this._display.screens.length === 1 && this._fbWidth > 0 && this._fbHeight > 0) {
+            if (!this._clipViewport) {
+                this._display.applyServerResolution(this._fbWidth, this._fbHeight, 0);
+                this._display.viewportChangeSize(this._fbWidth, this._fbHeight);
+            }
+            this._updateClip();
+            this._updateScale();
+        }
+    }
+
     _scheduleRemoteResize() {
         const stillAwaitingReattach = this._expectedSecondaryScreens > 0 &&
             (this._display.screens.length - 1) < this._expectedSecondaryScreens;
         if (!stillAwaitingReattach && this._expectedSecondaryScreens > 0) {
             this._expectedSecondaryScreens = 0;
+            this._reattachWindowDone = true;
             this.dispatchEvent(new CustomEvent("reattachwindowcomplete", {}));
         }
         const delay = stillAwaitingReattach ? 1500 : 500;
@@ -1876,17 +1932,14 @@ export default class RFB extends EventTargetMixin {
         this._resizeTimeout = null;
 
         if (this._isPrimaryDisplay) {
+            if (this._rfbConnectionState !== 'connected') {
+                return;
+            }
             if (this._expectedSecondaryScreens > 0) {
                 this._expectedSecondaryScreens = 0;
+                this._reattachWindowDone = true;
                 this.dispatchEvent(new CustomEvent("reattachwindowcomplete", {}));
-                if (this._display.screens.length === 1 && !this._clipViewport &&
-                    this._fbWidth > 0 && this._fbHeight > 0) {
-                    this._display.applyServerResolution(this._fbWidth, this._fbHeight, 0);
-                    this._display.viewportChangeSize(this._fbWidth, this._fbHeight);
-                }
-                if (this._scaleViewport && this._display.screens.length === 1) {
-                    this._updateScale();
-                }
+                this._restoreSingleScreenFallback();
             }
             if (
                 (this._viewOnly || !this._supportsSetDesktopSize) ||
@@ -1912,6 +1965,11 @@ export default class RFB extends EventTargetMixin {
 
             const size = this._screenSize(undefined, this._resizeSession);
             this._assignServerScreenIds(size);
+            if (!validateDesktopLayout(size, MAX_FB_DIMENSION)) {
+                Log.Warn("Not requesting remote resize due to invalid desktop layout.");
+                this._display.restoreScreens(screensBefore);
+                return;
+            }
             if (this._serverLayoutMatches(size)) {
                 for (let i = 0; i < this._serverScreenRects.length; i++) {
                     this._display.applyServerResolution(
@@ -2149,20 +2207,29 @@ export default class RFB extends EventTargetMixin {
     }
 
     _handleControlMessage(event) {
+        if (!event || !event.data || typeof event.data !== 'object') {
+            return;
+        }
         if (this._isPrimaryDisplay) {
             if (this._rfbConnectionState !== 'connected') {
                 return;
             }
             // Secondary to Primary screen message
-            let size;
             let coords;
             switch (event.data.eventType) {
-                case 'register':
-                    const details = {
-                        ...event.data.details,
-                        screenID: event.data.screenID
+                case 'register': {
+                    if (typeof event.data.screenID !== 'string' || !event.data.screenID) {
+                        break;
                     }
-                    this._display.addScreen(event.data.screenID, event.data.width, event.data.height, event.data.pixelRatio, event.data.containerHeight, event.data.containerWidth, event.data.scale, event.data.serverWidth, event.data.serverHeight, event.data.x, event.data.y, event.data.windowId);
+                    const details = {
+                        ...(event.data.details && typeof event.data.details === 'object' ? event.data.details : {}),
+                        screenID: event.data.screenID,
+                        windowId: event.data.windowId || null
+                    };
+                    const regResult = this._display.addScreen(event.data.screenID, event.data.width, event.data.height, event.data.pixelRatio, event.data.containerHeight, event.data.containerWidth, event.data.scale, event.data.serverWidth, event.data.serverHeight, event.data.x, event.data.y, event.data.windowId);
+                    if (regResult === false) {
+                        break;
+                    }
                     const regIndex = this._display.screens.findIndex(s => s.screenID === event.data.screenID);
                     if (regIndex > 0) {
                         this._proxyRFBMessage('screenRegistrationConfirmed', [
@@ -2177,18 +2244,23 @@ export default class RFB extends EventTargetMixin {
                     this.dispatchEvent(new CustomEvent("screenregistered", { detail: details }));
                     Log.Info(`Secondary monitor (${event.data.screenID}) has been registered.`);
                     break;
+                }
                 case 'reattach': {
-                    const existed = this._display.screens.some(s => s.screenID === event.data.screenID);
-                    const result = this._display.addScreen(event.data.screenID, event.data.width, event.data.height, event.data.pixelRatio, event.data.containerHeight, event.data.containerWidth, event.data.scale, event.data.serverWidth, event.data.serverHeight, event.data.x, event.data.y, event.data.windowId, true);
-                    const reattachIndex = this._display.screens.findIndex(s => s.screenID === event.data.screenID);
-                    if (reattachIndex > 0) {
-                        this._proxyRFBMessage('screenRegistrationConfirmed', [
-                            this._display.screens[reattachIndex].screenID,
-                            reattachIndex,
-                            this._display.screens[reattachIndex].x,
-                            this._display.screens[reattachIndex].y
-                        ]);
+                    if (typeof event.data.screenID !== 'string' || !event.data.screenID) {
+                        break;
                     }
+                    const existed = this._display.screens.some(s => s.screenID === event.data.screenID);
+                    const result = this._display.addScreen(event.data.screenID, event.data.width, event.data.height, event.data.pixelRatio, event.data.containerHeight, event.data.containerWidth, event.data.scale, event.data.serverWidth, event.data.serverHeight, event.data.x, event.data.y, event.data.windowId, !existed);
+                    const reattachIndex = this._display.screens.findIndex(s => s.screenID === event.data.screenID);
+                    if (reattachIndex <= 0) {
+                        break;
+                    }
+                    this._proxyRFBMessage('screenRegistrationConfirmed', [
+                        this._display.screens[reattachIndex].screenID,
+                        reattachIndex,
+                        this._display.screens[reattachIndex].x,
+                        this._display.screens[reattachIndex].y
+                    ]);
                     if (!existed) {
                         this._sendEncodings();
                     }
@@ -2215,18 +2287,13 @@ export default class RFB extends EventTargetMixin {
                             (this._resizeSession || (this._forcedResolutionX && this._forcedResolutionY))) {
                             const size = this._screenSize(undefined, this._resizeSession);
                             this._assignServerScreenIds(size);
-                            if (this._validateDimensions(size.serverWidth, size.serverHeight)) {
+                            if (validateDesktopLayout(size, MAX_FB_DIMENSION)) {
                                 RFB.messages.setDesktopSize(this._sock, size, this._screenFlags);
                             } else {
                                 Log.Warn("Not requesting remote resize to " + size.serverWidth + "x" + size.serverHeight + " (max " + MAX_FB_DIMENSION + ")");
                             }
-                        } else if (this._display.screens.length === 1 && this._fbWidth > 0 && this._fbHeight > 0) {
-                            if (!this._clipViewport) {
-                                this._display.applyServerResolution(this._fbWidth, this._fbHeight, 0);
-                                this._display.viewportChangeSize(this._fbWidth, this._fbHeight);
-                            }
-                            this._updateClip();
-                            this._updateScale();
+                        } else {
+                            this._restoreSingleScreenFallback();
                         }
                         this._sendEncodings();
                         this._updateContinuousUpdates();
@@ -2311,7 +2378,7 @@ export default class RFB extends EventTargetMixin {
                     window.close();
                     break;
                 case 'applySettings':
-                    if (!this._isPrimaryDisplay) {
+                    if (!this._isPrimaryDisplay && Array.isArray(event.data.args)) {
                         this.enableHiDpi = event.data.args[0];
                         this.clipViewport = event.data.args[1];
                         this.scaleViewport = event.data.args[2];
@@ -2322,13 +2389,16 @@ export default class RFB extends EventTargetMixin {
 
                     break;
                 case 'applyScreenPlan':
-                    if (event.data.args[0] == this._display.screenID) {
+                    if (Array.isArray(event.data.args) && event.data.args[0] === this._display.screenID) {
                         this._display.screens[0].screenIndex = event.data.args[1];
-                        if (typeof event.data.args[2] === 'number') {
+                        let sizeChanged = false;
+                        if (typeof event.data.args[2] === 'number' && event.data.args[2] !== this._display.screens[0].width) {
                             this._display.screens[0].width = event.data.args[2];
+                            sizeChanged = true;
                         }
-                        if (typeof event.data.args[3] === 'number') {
+                        if (typeof event.data.args[3] === 'number' && event.data.args[3] !== this._display.screens[0].height) {
                             this._display.screens[0].height = event.data.args[3];
+                            sizeChanged = true;
                         }
                         if (typeof event.data.args[4] === 'number') {
                             this._display.screens[0].x = event.data.args[4];
@@ -2336,12 +2406,19 @@ export default class RFB extends EventTargetMixin {
                         if (typeof event.data.args[5] === 'number') {
                             this._display.screens[0].y = event.data.args[5];
                         }
-
-                        this.updateConnectionSettings();
+                        if (sizeChanged) {
+                            if (this._scaleViewport && this._clipViewport) {
+                                this._updateClip();
+                            }
+                            this._updateScale();
+                            if (!this._scaleViewport && this._clipViewport) {
+                                this._updateClip();
+                            }
+                        }
                     }
                     break;
                 case 'screenRegistrationConfirmed':
-                    if (event.data.args[0] == this._display.screenID) {
+                    if (Array.isArray(event.data.args) && event.data.args[0] === this._display.screenID) {
                         this._display.screens[0].screenIndex = event.data.args[1];
                         if (typeof event.data.args[2] === 'number') {
                             this._display.screens[0].x = event.data.args[2];
@@ -3707,6 +3784,10 @@ export default class RFB extends EventTargetMixin {
         RFB.messages.fbUpdateRequest(this._sock, false, 0, 0, this._fbWidth, this._fbHeight);
 
         this._updateConnectionState('connected');
+        if (this._expectedSecondaryScreens > 0 &&
+            (this._display.screens.length - 1) < this._expectedSecondaryScreens) {
+            this._scheduleRemoteResize();
+        }
 
         //Register pipe based extensions
         initializePrinterRelay(this);
@@ -5006,16 +5087,15 @@ export default class RFB extends EventTargetMixin {
             const w = this._sock.rQshift16();           // width
             const h = this._sock.rQshift16();           // height
             const flags = this._sock.rQshift32() >>> 0; // flags
-            if (i == 0) {
-                this._screenIndex = 0;
-                this._screenFlags = flags;
-            }
             screenRects.push({ id: sI, flags, x, y, width: w, height: h });
             Log.Debug(`Server reported screen ${sI} with resolution ${w}x${h} at ${x}x${y}`);
         }
         this._serverScreenRects = screenRects;
         if (this._seededServerScreenIds && screenRects.length > 0) {
-            const sharesAnyId = screenRects.some(r => this._knownServerScreenIds.includes(r.id));
+            const sharesAnyId = screenRects.some(r =>
+                (this._primaryServerScreenId !== null && r.id === this._primaryServerScreenId) ||
+                this._knownServerScreenIds.includes(r.id)
+            );
             if (!sharesAnyId) {
                 this._primaryServerScreenId = screenRects[0].id;
                 this._knownServerScreenIds = [];
@@ -5029,6 +5109,12 @@ export default class RFB extends EventTargetMixin {
         }
         if (this._primaryServerScreenId === null && screenRects.length > 0) {
             this._primaryServerScreenId = screenRects[0].id;
+        }
+        const primaryRect = (typeof this._primaryServerScreenId === 'number' &&
+            screenRects.find(r => r.id === this._primaryServerScreenId)) || screenRects[0] || null;
+        if (primaryRect) {
+            this._screenIndex = 0;
+            this._screenFlags = primaryRect.flags;
         }
         this.dispatchEvent(new CustomEvent("serverscreenschanged", {
             detail: {
@@ -5048,8 +5134,7 @@ export default class RFB extends EventTargetMixin {
             if (awaitingReattach) {
                 // Defer remote resize while open secondary displays reattach so we do not
                 // briefly tear down secondary RandR outputs and evacuate windows to primary.
-                clearTimeout(this._resizeTimeout);
-                this._resizeTimeout = setTimeout(this._requestRemoteResize.bind(this), 1500);
+                this._scheduleRemoteResize();
             } else {
                 this._requestRemoteResize();
             }
@@ -5064,8 +5149,18 @@ export default class RFB extends EventTargetMixin {
             this._FBU.width > 0 && this._FBU.height > 0) {
             this._display.applyServerResolution(this._FBU.width, this._FBU.height, 0);
         } else {
+            if (primaryRect) {
+                this._display.applyServerResolution(primaryRect.width, primaryRect.height, 0);
+            }
             for (let i = 0; i < screenRects.length; i += 1) {
-                this._display.applyServerResolution(screenRects[i].width, screenRects[i].height, i);
+                if (screenRects[i] === primaryRect) {
+                    continue;
+                }
+                const targetIdx = this._display.screens.findIndex(s => s.serverScreenId === screenRects[i].id);
+                const idx = targetIdx > 0 ? targetIdx : i;
+                if (idx > 0) {
+                    this._display.applyServerResolution(screenRects[i].width, screenRects[i].height, idx);
+                }
             }
         }
 
@@ -5103,6 +5198,16 @@ export default class RFB extends EventTargetMixin {
                 + msg);
         } else {
             this._resize(this._FBU.width, this._FBU.height);
+            if (!this._resizeSession && !this._clipViewport &&
+                this._display.screens.length > 1 && primaryRect &&
+                primaryRect.width > 0 && primaryRect.height > 0 &&
+                (this._canvas.width !== primaryRect.width ||
+                 this._canvas.height !== primaryRect.height ||
+                 this._display.screens[0].serverWidth !== primaryRect.width ||
+                 this._display.screens[0].serverHeight !== primaryRect.height)) {
+                this._display.viewportChangeSize(primaryRect.width, primaryRect.height);
+                this._updateScale();
+            }
             if (!firstUpdate &&
                 this._isPrimaryDisplay &&
                 this._resizeSession &&

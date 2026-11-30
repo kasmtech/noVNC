@@ -159,6 +159,9 @@ export default class RFB extends EventTargetMixin {
         this._connectionID = deriveConnectionID(
             typeof window !== 'undefined' && window.location ? window.location.href : ''
         );
+        this._sessionScope = (typeof options.sessionScope === 'string' && options.sessionScope)
+            ? options.sessionScope : null;
+        this._boundPrimaryScreenID = null;
         this._screenFlags = 0;
         this._qemuExtKeyEventSupported = false;
 
@@ -2219,6 +2222,10 @@ export default class RFB extends EventTargetMixin {
             { detail: { capabilities: this._capabilities } }));
     }
 
+    _matchesSessionScope(incomingScope) {
+        return !this._sessionScope || !incomingScope || this._sessionScope === incomingScope;
+    }
+
     _proxyRFBMessage(messageType, data) {
         if (!this._controlChannel) { return; }
         let message = {
@@ -2227,12 +2234,16 @@ export default class RFB extends EventTargetMixin {
             screenID: this._display.screenID,
             screenIndex: this._display.screenIndex,
             mouseLastScreenIndex: this._mouseLastScreenIndex,
+            sessionScope: this._sessionScope,
         }
         this._controlChannel.postMessage(message);
     }
 
     _handleControlMessage(event) {
         if (!event || !event.data || typeof event.data !== 'object') {
+            return;
+        }
+        if (!this._matchesSessionScope(event.data.sessionScope)) {
             return;
         }
         if (this._isPrimaryDisplay) {
@@ -2385,6 +2396,12 @@ export default class RFB extends EventTargetMixin {
             }
         } else {
             // Primary to secondary screen message
+            if (event.data.eventType !== 'screenRegistrationConfirmed' &&
+                this._boundPrimaryScreenID &&
+                event.data.screenID &&
+                event.data.screenID !== this._boundPrimaryScreenID) {
+                return;
+            }
             switch (event.data.eventType) {
                 case 'updateCursor':
                     this._updateCursor(...event.data.args);
@@ -2444,6 +2461,7 @@ export default class RFB extends EventTargetMixin {
                     break;
                 case 'screenRegistrationConfirmed':
                     if (Array.isArray(event.data.args) && event.data.args[0] === this._display.screenID) {
+                        this._boundPrimaryScreenID = event.data.screenID || null;
                         this._display.screens[0].screenIndex = event.data.args[1];
                         if (typeof event.data.args[2] === 'number') {
                             this._display.screens[0].x = event.data.args[2];
@@ -2461,7 +2479,8 @@ export default class RFB extends EventTargetMixin {
         if (!this._isPrimaryDisplay && this._controlChannel) {
             let message = {
                 eventType: 'unregister',
-                screenID: this._display.screenID
+                screenID: this._display.screenID,
+                sessionScope: this._sessionScope,
             }
             this._controlChannel.postMessage(message);
         }
@@ -2494,6 +2513,7 @@ export default class RFB extends EventTargetMixin {
                 containerWidth: screen.containerWidth,
                 containerHeight: screen.containerHeight,
                 channel: null,
+                sessionScope: this._sessionScope,
                 details
             }
             this._controlChannel.postMessage(message);
@@ -2511,6 +2531,8 @@ export default class RFB extends EventTargetMixin {
         if (!this._controlChannel) { return; }
         let message = {
             eventType: 'identify',
+            screenID: this._display.screenID,
+            sessionScope: this._sessionScope,
             screens
         }
         this._controlChannel.postMessage(message);

@@ -19,6 +19,7 @@ const UI = {
     controlChannel: null,
     _controlChannelCtor: null,
     _cachedWindowId: null,
+    _cachedSessionScope: null,
     autoReattach: false,
     lastPrimaryScreenID: null,
     _pendingPrimaryScreenID: null,
@@ -29,6 +30,33 @@ const UI = {
     _getConnectionID() {
         const href = (typeof window !== 'undefined' && window.location && window.location.href) ? window.location.href : '';
         return deriveConnectionID(href);
+    },
+
+    _getSessionScope() {
+        try {
+            if (typeof window !== 'undefined' && window.location && window.location.search) {
+                const scope = new URLSearchParams(window.location.search).get('sessionScope');
+                if (scope) {
+                    UI._cachedSessionScope = scope;
+                    return scope;
+                }
+            }
+        } catch (e) {}
+        return UI._cachedSessionScope || null;
+    },
+
+    _matchesSessionScope(incomingScope) {
+        const ownScope = UI._getSessionScope();
+        return !ownScope || !incomingScope || ownScope === incomingScope;
+    },
+
+    _matchesPrimaryOrUnconfirmed(incomingPrimaryId) {
+        const activePrimaryId = UI.lastPrimaryScreenID || UI._pendingPrimaryScreenID;
+        if (UI.rfb && UI._registrationConfirmed && activePrimaryId &&
+            incomingPrimaryId && activePrimaryId !== incomingPrimaryId) {
+            return false;
+        }
+        return true;
     },
 
     _getWindowId() {
@@ -95,6 +123,7 @@ const UI = {
                 windowId,
                 screenID: UI.screenID || (UI.screen && UI.screen.screenID) || null,
                 primaryScreenID: UI.lastPrimaryScreenID || UI._pendingPrimaryScreenID || null,
+                sessionScope: UI._getSessionScope(),
                 targetBounds: UI._readWindowBounds(),
             });
         } catch (e) {}
@@ -107,7 +136,9 @@ const UI = {
     //Render default UI
     start() {
         UI._cachedWindowId = null;
+        UI._cachedSessionScope = null;
         UI._getWindowId();
+        UI._getSessionScope();
         try {
             if (window.sessionStorage && window.sessionStorage.getItem('kasmvnc_secondary_authed') === '1') {
                 UI.autoReattach = true;
@@ -129,6 +160,7 @@ const UI = {
                             eventType: 'secondaryclosed',
                             windowId,
                             screenID: UI.screenID || (UI.screen && UI.screen.screenID) || null,
+                            sessionScope: UI._getSessionScope(),
                         });
                     } catch (err) {}
                 }
@@ -380,7 +412,8 @@ const UI = {
                             repeaterID: UI.getSetting('repeaterID', false),
                             credentials: { password: null },
                             hiDpi: UI.getSetting('enable_hidpi', true, false),
-                            videoRenderingMode: UI.getSetting('video_rendering_mode')
+                            videoRenderingMode: UI.getSetting('video_rendering_mode'),
+                            sessionScope: UI._getSessionScope(),
                         },
                         null,
                         false // Not a primary display
@@ -458,17 +491,26 @@ const UI = {
         if (!event || !event.data) {
             return;
         }
+        if (!UI._matchesSessionScope(event.data.sessionScope)) {
+            return;
+        }
         switch (event.data.eventType) {
             case 'identify':
-                UI.identify(event.data)
+                if (UI._matchesPrimaryOrUnconfirmed(event.data.screenID)) {
+                    UI.identify(event.data);
+                }
                 break;
             case 'secondarydisconnected':
-                UI.updateVisualState('disconnected');
+                if (UI._matchesPrimaryOrUnconfirmed(event.data.screenID)) {
+                    UI.updateVisualState('disconnected');
+                }
                 break;
             case 'terminate':
-                UI._terminatingFromPrimary = true;
-                UI.disconnect(false);
-                try { window.close(); } catch (e) {}
+                if (UI._matchesPrimaryOrUnconfirmed(event.data.screenID)) {
+                    UI._terminatingFromPrimary = true;
+                    UI.updateVisualState('disconnected');
+                    try { window.close(); } catch (e) {}
+                }
                 break;
             case 'probe_secondaries':
                 if (UI.autoReattach || UI.rfb || (UI._getWindowId() && window.localStorage.getItem('autoPlacement') === null)) {
@@ -489,6 +531,9 @@ const UI = {
                     if (UI.rfb) {
                         const activePrimaryId = UI.lastPrimaryScreenID || UI._pendingPrimaryScreenID;
                         if (activePrimaryId && incomingPrimaryId && activePrimaryId === incomingPrimaryId) {
+                            break;
+                        }
+                        if (UI._registrationConfirmed && activePrimaryId && incomingPrimaryId) {
                             break;
                         }
                         UI.disconnect(true);

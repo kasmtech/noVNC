@@ -2113,14 +2113,16 @@ export default class Display {
         const { codec, keyFrame, streamMode, data, x, y, width, height, frameId } = e.data;
 
         // Reconfigure decoder on first use or when codec/dimensions/streaming mode change
-        if (!this._localDecoder || this._localDecoderCodec !== codec ||
+        if (!this._localDecoder || this._localDecoder.state === 'closed' ||
+            this._localDecoder.state === 'unconfigured' ||
+            this._localDecoderCodec !== codec ||
             this._localDecoderW !== width || this._localDecoderH !== height ||
             (keyFrame && this._localDecoderStreamMode !== streamMode)) {
             if (!keyFrame)
                 return;
 
             if (this._localDecoder) {
-                this._localDecoder.close();
+                try { this._localDecoder.close(); } catch (err) {}
                 this._localDecoderMeta.clear();
             }
             this._localDecoder = new VideoDecoder({
@@ -2154,7 +2156,15 @@ export default class Display {
             this._localDecoderW = width;
             this._localDecoderH = height;
             this._localDecoderStreamMode = streamMode;
-            this._configureLocalDecoder(codec, width, height, streamMode);
+            try {
+                this._configureLocalDecoder(codec, width, height, streamMode);
+            } catch (err) {
+                Log.Error('Secondary VideoDecoder configure error:', err);
+                try { this._localDecoder.close(); } catch (closeErr) {}
+                this._localDecoder = null;
+                this._localDecoderMeta.clear();
+                return;
+            }
             this._localDecoderNeedKey = true;
         }
 

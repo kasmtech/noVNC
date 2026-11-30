@@ -171,6 +171,7 @@ export default class KasmVideoDecoder {
                     try { this._decoders.get(screenId).decoder.close(); } catch (e) {}
                     this._decoders.delete(screenId);
                 }
+                this._clearTimestampMapFrom(screenId, true);
                 const buffer = dataArr.buffer.slice(
                     dataArr.byteOffset, dataArr.byteOffset + dataArr.byteLength);
                 // Translate from global VNC framebuffer coordinates to screen-local coordinates.
@@ -326,6 +327,14 @@ export default class KasmVideoDecoder {
         return [keyFrame, codecTypeId, data];
     }
 
+    _clearTimestampMapFrom(screenId, exactMatch = false) {
+        for (const [ts, meta] of Array.from(this._timestampMap.entries())) {
+            if (meta && (exactMatch ? meta.screenId === screenId : meta.screenId >= screenId)) {
+                this._timestampMap.delete(ts);
+            }
+        }
+    }
+
     resetScreensFrom(minScreenId = 1) {
         for (const [id, entry] of Array.from(this._decoders.entries())) {
             if (id >= minScreenId) {
@@ -333,6 +342,7 @@ export default class KasmVideoDecoder {
                 this._decoders.delete(id);
             }
         }
+        this._clearTimestampMapFrom(minScreenId, false);
     }
 
     dispose() {

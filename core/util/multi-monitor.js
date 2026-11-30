@@ -57,7 +57,7 @@ export function normalizeWaylandRect(left, top, width, height, fallbackScreen = 
     return { left: outLeft, top: outTop, width, height };
 }
 
-function rectsOverlap(a, b, eps = 0.01) {
+function rectsOverlap(a, b, eps = 1e-4) {
     return a.x < (b.x + b.w - eps) &&
         (a.x + a.w) > (b.x + eps) &&
         a.y < (b.y + b.h - eps) &&

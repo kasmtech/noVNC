@@ -289,7 +289,9 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             }
             UI._reloadingSecondaries.clear();
         }
-        UI._blockedDesiredSecondaries = null;
+        UI._saveBlockedDesiredSecondaries(null);
+        UI._pendingManualRestoreHint = false;
+        ScreenUI._cachedSessionScope = null;
         if (UI._foreignSecondaryWindows) {
             UI._foreignSecondaryWindows.clear();
         }
@@ -1019,13 +1021,19 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
                 return fakeWin;
             });
 
+            // Disconnected addSecondaryMonitor returns early without opening a popup
+            Object.assign(UI, { rfb: undefined });
+            await UI.addSecondaryMonitor();
+            expect(openCalls.length).to.equal(0);
+
+            Object.assign(UI, { rfb: makePrimaryRFB(2560, 1400) });
             await UI.addSecondaryMonitor();
             expect(openCalls.length).to.equal(1);
             expect(openCalls[0].features).to.equal('popup=yes,left=0,top=0,width=2560,height=1400');
             expect(openCalls[0].url).to.include('targetLeft=0&targetTop=0&targetWidth=2560&targetHeight=1400');
 
             // 2. Close the popup and open again: must STILL choose the free Left monitor (no off-by-one wrap bug!)
-            openCalls[0].fakeWin.closed = true;
+            Object.assign(openCalls[0].fakeWin, { closed: true });
             await UI.addSecondaryMonitor();
             expect(openCalls.length).to.equal(2);
             expect(openCalls[1].features).to.equal('popup=yes,left=0,top=0,width=2560,height=1400');
@@ -2580,6 +2588,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             return popupIdx === 1 ? { closed: false } : null;
         });
         try {
+            UI.displayWindows = new Map([['primary', 'primary']]);
             UI._restoreDesiredSecondaryMonitors({
                 count: 2,
                 windows: [
@@ -2610,5 +2619,185 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
         UI.monitorDragOk = true;
         UI.monitorMouseUp({ preventDefault() {}, stopPropagation() {} });
         expect(UI.monitorDragOk).to.equal(false);
+    });
+
+    it('should prevent cross-tab secondary hijack, handle async probe ordering, isolate sessionScope, persist blocked slots across reconnects, and support real F5 register-before-alive', function () {
+        const mmCanvas = document.getElementById('noVNC_multiMonitorWidget');
+        mmCanvas.width = 600;
+        mmCanvas.height = 400;
+        if (window.screen) {
+            overrideProp(window.screen, 'isExtended', true);
+        }
+        for (const [key, val] of [
+            ['host', '127.0.0.1'],
+            ['port', '8444'],
+            ['path', 'sessionA'],
+            ['encrypt', true],
+            ['resize', 'remote'],
+            ['reconnect', false],
+        ]) {
+            const el = document.getElementById('noVNC_setting_' + key);
+            if (el.tagName !== 'SELECT') {
+                if (typeof val === 'boolean') {
+                    el.type = 'checkbox';
+                    delete el.options;
+                } else if (key === 'resize') {
+                    el.options = [{ value: 'off' }, { value: 'scale' }, { value: 'remote' }];
+                } else {
+                    delete el.options;
+                }
+            }
+            UI.forceSetting(key, val, false);
+        }
+
+        // 1. Confirmed secondary on Primary 1 ignores primaryconnected, secondarydisconnected, and terminate from Primary 2
+        const primary1 = makePrimaryRFB(1920, 1080);
+        setTestSearch('?windowId=win-p1-s1');
+        ScreenUI.connect();
+        setTestSearch('');
+        expect(primary1._display.screens.length).to.equal(2);
+        expect(ScreenUI._registrationConfirmed).to.equal(true);
+        const origPrimaryId = ScreenUI.lastPrimaryScreenID;
+
+        const primary2 = makePrimaryRFB(1920, 1080);
+        // primary2 auto-broadcasts primaryconnected; confirmed ScreenUI must stay on primary1
+        expect(primary1._display.screens.length).to.equal(2);
+        expect(primary2._display.screens.length).to.equal(1);
+        expect(ScreenUI.lastPrimaryScreenID).to.equal(origPrimaryId);
+        // primary2 disconnect (secondarydisconnected) and terminate must not affect ScreenUI on primary1
+        primary2.terminate();
+        primary2.disconnect();
+        expect(ScreenUI.rfb).to.not.equal(null);
+        expect(ScreenUI.lastPrimaryScreenID).to.equal(origPrimaryId);
+        ScreenUI.disconnect(true);
+        if (ScreenUI.controlChannel) {
+            ScreenUI.controlChannel.close();
+            ScreenUI.controlChannel = null;
+        }
+        ScreenUI.screen = {};
+        ScreenUI.screenID = null;
+        primary1.disconnect();
+
+        // 2. Async probe_secondaries: secondary_alive arriving BEFORE primary_active gets purged from _probedSecondaries & windowTargetBounds
+        UI.rfb = undefined;
+        UI._initDiscoveryChannel();
+        const spyCh = new BroadcastChannel(primary1.connectionID);
+        spyCh.postMessage({
+            eventType: 'secondary_alive',
+            windowId: 'win-foreign',
+            screenID: 'sec-foreign',
+            primaryScreenID: 'foreign-primary-1',
+            targetBounds: { left: 1920, top: 0, width: 1280, height: 720 },
+        });
+        expect(UI._probedSecondaries.has('win-foreign')).to.equal(true);
+        expect(UI.windowTargetBounds.has('win-foreign')).to.equal(true);
+        spyCh.postMessage({
+            eventType: 'primary_active',
+            instanceId: 'other-tab-id',
+            primaryScreenID: 'foreign-primary-1',
+            windowIds: ['win-foreign'],
+        });
+        expect(UI._probedSecondaries.has('win-foreign')).to.equal(false);
+        expect(UI.windowTargetBounds.has('win-foreign')).to.equal(false);
+        expect(UI._foreignPrimaryIds.has('foreign-primary-1')).to.equal(true);
+        // primary_inactive releases foreign records once that tab disconnects
+        spyCh.postMessage({
+            eventType: 'primary_inactive',
+            instanceId: 'other-tab-id',
+            primaryScreenID: 'foreign-primary-1',
+        });
+        expect(UI._foreignPrimaryIds.has('foreign-primary-1')).to.equal(false);
+        spyCh.close();
+
+        // 3. Session scoping via sessionScope isolates sessionA vs sessionB on same origin
+        const rfbA = new RFB(document.createElement('div'), document.createElement('textarea'), 'wss://host:8444/sessionA', { sessionScope: 'host:8444/sessionA' }, undefined, true);
+        rfbs.push(rfbA);
+        clock.tick();
+        rfbA._sock._websocket._open();
+        rfbA._updateConnectionState('connected');
+        setTestSearch('?windowId=win-sec-b&sessionScope=' + encodeURIComponent('host:8444/sessionB'));
+        const rfbB = new RFB(document.createElement('div'), document.createElement('textarea'), '', { sessionScope: 'host:8444/sessionB' }, undefined, false);
+        rfbs.push(rfbB);
+        rfbB.attachSecondaryDisplay(null);
+        setTestSearch('');
+        expect(rfbA._display.screens.length).to.equal(1);
+        rfbB.disconnect(false);
+        rfbA.disconnect();
+
+        // 4. Blocked popup slots survive disconnectFinished / reconnect and delete credited keys from blocked.layout
+        const priBlocked = makePrimaryRFB(1920, 1080);
+        UI.rfb = priBlocked;
+        priBlocked.addEventListener('screenregistered', UI.screenRegistered);
+        UI.registeredWindows = new Map([['primary', 'primary']]);
+        let popAttempt = 0;
+        const restoreBlock = overrideProp(window, 'open', () => {
+            popAttempt++;
+            return popAttempt === 1 ? { closed: false } : null;
+        });
+        try {
+            UI._restoreDesiredSecondaryMonitors({
+                count: 2,
+                windows: [
+                    { windowId: 'old-b1', targetBounds: { left: 1920, top: 0, width: 1280, height: 720 } },
+                    { windowId: 'old-b2', targetBounds: { left: 3200, top: 0, width: 1280, height: 720 } },
+                ],
+                layout: { primary: { x: 0, y: 0 }, 'old-b1': { x: 1920, y: 0 }, 'old-b2': { x: 3200, y: 0 } },
+            });
+        } finally {
+            restoreBlock();
+        }
+        // Simulate transient disconnectFinished while popup 1 remains open
+        priBlocked.disconnect();
+        UI.disconnectFinished({ detail: { clean: true } });
+        expect(UI._blockedDesiredSecondaries).to.not.equal(null);
+        expect(UI._loadBlockedDesiredSecondaries().count).to.equal(1);
+        const openedB1 = Array.from(UI.displayWindows.keys()).find(k => k !== 'primary');
+        const priReconn = makePrimaryRFB(1920, 1080);
+        UI.rfb = priReconn;
+        priReconn.addEventListener('screenregistered', UI.screenRegistered);
+        setTestSearch(`?windowId=${openedB1}`);
+        const secB1 = makeSecondaryRFB(1280, 720);
+        secB1.attachSecondaryDisplay(null);
+        setTestSearch('');
+        expect(UI._loadDesiredSecondaries().count).to.equal(2);
+        // Manual Add Monitor fills remaining blocked slot and deletes old-b2 from blocked/desired layout
+        setTestSearch('?windowId=manual-b2');
+        const secB2 = makeSecondaryRFB(1280, 720);
+        secB2.attachSecondaryDisplay(null);
+        setTestSearch('');
+        expect(UI._blockedDesiredSecondaries).to.equal(null);
+        expect(UI._loadBlockedDesiredSecondaries()).to.equal(null);
+        expect(Object.hasOwn(UI._loadDesiredSecondaries().layout, 'old-b2')).to.equal(false);
+        secB1.disconnect(true);
+        secB2.disconnect(true);
+
+        // 5. Real F5 order: register arrives BEFORE secondary_alive, plus >150ms unreferenced reload grace (600ms)
+        UI.rfb = priReconn;
+        UI._initDiscoveryChannel();
+        const unrefCh = new BroadcastChannel(priReconn.connectionID);
+        UI.displayWindows = new Map([['primary', 'primary']]);
+        UI.savedMonitorLayout = new Map([['primary', { x: 1280, y: 0 }], ['win-unref', { x: 0, y: 0 }]]);
+        UI._persistSavedMonitorLayout();
+        unrefCh.postMessage({ eventType: 'secondaryclosed', windowId: 'win-unref' });
+        clock.tick(250);
+        // Still within 600ms unreferenced F5 grace: register arrives BEFORE secondary_alive!
+        setTestSearch('?windowId=win-unref');
+        const secUnref = makeSecondaryRFB(1280, 720);
+        secUnref.attachSecondaryDisplay(null);
+        setTestSearch('');
+        expect(priReconn._display.screens[0].x).to.equal(1280);
+        expect(priReconn._display.screens[1].x).to.equal(0);
+        expect(UI._pendingSecondaryCloseTimers.has('win-unref')).to.equal(false);
+        expect(UI._reloadingSecondaries.has('win-unref')).to.equal(false);
+        unrefCh.close();
+        secUnref.disconnect(true);
+
+        // 6. KasmVideoDecoder.resetScreensFrom also prunes stale _timestampMap entries
+        const kv2 = new KasmVideoDecoder(priReconn, priReconn._display);
+        kv2._timestampMap.set(1, { screenId: 0 });
+        kv2._timestampMap.set(2, { screenId: 1 });
+        kv2.resetScreensFrom(1);
+        expect(kv2._timestampMap.has(1)).to.equal(true);
+        expect(kv2._timestampMap.has(2)).to.equal(false);
     });
 });

@@ -326,6 +326,15 @@ export default class KasmVideoDecoder {
         return [keyFrame, codecTypeId, data];
     }
 
+    resetScreensFrom(minScreenId = 1) {
+        for (const [id, entry] of Array.from(this._decoders.entries())) {
+            if (id >= minScreenId) {
+                try { entry.decoder.close(); } catch (e) {}
+                this._decoders.delete(id);
+            }
+        }
+    }
+
     dispose() {
         for (let screen of this._decoders.values()) {
             try { screen.decoder.close(); } catch (e) {}

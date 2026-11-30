@@ -35,10 +35,23 @@ export function normalizeWaylandRect(left, top, width, height, fallbackScreen = 
         if ((fLeft !== 0 || fTop !== 0) &&
             fWidth > 0 && fHeight > 0 &&
             outLeft >= 0 && outTop >= 0 &&
-            outLeft < fWidth && outTop < fHeight &&
-            (outLeft < fLeft || outTop < fTop)) {
-            outLeft = (fallbackScreen.availLeft ?? fLeft) + outLeft;
-            outTop = (fallbackScreen.availTop ?? fTop) + outTop;
+            outLeft < fWidth && outTop < fHeight) {
+            const cx = outLeft + width / 2;
+            const cy = outTop + height / 2;
+            const inGlobalScreen =
+                cx >= fLeft && cx < fLeft + fWidth &&
+                cy >= fTop && cy < fTop + fHeight;
+            const shiftLeft = fallbackScreen.availLeft ?? fLeft;
+            const shiftTop = fallbackScreen.availTop ?? fTop;
+            const shiftedCx = shiftLeft + cx;
+            const shiftedCy = shiftTop + cy;
+            const shiftedInScreen =
+                shiftedCx >= fLeft && shiftedCx < fLeft + fWidth &&
+                shiftedCy >= fTop && shiftedCy < fTop + fHeight;
+            if (!inGlobalScreen && shiftedInScreen) {
+                outLeft = shiftLeft + outLeft;
+                outTop = shiftTop + outTop;
+            }
         }
     }
     return { left: outLeft, top: outTop, width, height };
@@ -51,12 +64,14 @@ function rectsOverlap(a, b, eps = 0.01) {
         (a.y + a.h) > (b.y + eps);
 }
 
-function rectsTouch(a, b, tol = 0.5) {
+function rectsTouch(a, b, tol = 0.05) {
     const hGap = Math.max(0, a.x - (b.x + b.w), b.x - (a.x + a.w));
     const vGap = Math.max(0, a.y - (b.y + b.h), b.y - (a.y + a.h));
     const vOverlap = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
     const hOverlap = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
-    return (hGap <= tol && vOverlap >= 1) || (vGap <= tol && hOverlap >= 1);
+    const minV = Math.min(1, a.h / 2, b.h / 2);
+    const minH = Math.min(1, a.w / 2, b.w / 2);
+    return (hGap <= tol && vOverlap >= minV) || (vGap <= tol && hOverlap >= minH);
 }
 
 export function compactMonitorRects(monitors) {
@@ -108,14 +123,8 @@ export function compactMonitorRects(monitors) {
         if (!placed.some(p => rectsTouch(m, p))) {
             let bestSnap = null;
             let bestCost = Infinity;
-            for (const p of placed) {
-                const snapX = m.x >= p.x + p.w ? (p.x + p.w) : (m.x + m.w <= p.x ? (p.x - m.w) : m.x);
-                const snapY = m.y >= p.y + p.h ? (p.y + p.h) : (m.y + m.h <= p.y ? (p.y - m.h) : m.y);
-                const candidates = [
-                    { x: snapX, y: m.y },
-                    { x: m.x, y: snapY },
-                    { x: snapX, y: snapY },
-                ];
+            const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+            const tryCandidates = (candidates) => {
                 for (const c of candidates) {
                     const testRect = { x: c.x, y: c.y, w: m.w, h: m.h };
                     if (placed.some(q => rectsOverlap(testRect, q))) {
@@ -130,6 +139,31 @@ export function compactMonitorRects(monitors) {
                         bestSnap = c;
                     }
                 }
+            };
+            const primaryCandidates = [];
+            const fallbackCandidates = [];
+            for (const p of placed) {
+                const snapX = m.x >= p.x + p.w ? (p.x + p.w) : (m.x + m.w <= p.x ? (p.x - m.w) : m.x);
+                const snapY = m.y >= p.y + p.h ? (p.y + p.h) : (m.y + m.h <= p.y ? (p.y - m.h) : m.y);
+                primaryCandidates.push(
+                    { x: snapX, y: m.y },
+                    { x: m.x, y: snapY },
+                    { x: snapX, y: snapY },
+                );
+                const edgeMinV = Math.min(1, m.h / 2, p.h / 2);
+                const edgeMinH = Math.min(1, m.w / 2, p.w / 2);
+                const clampedY = clamp(m.y, p.y - m.h + edgeMinV, p.y + p.h - edgeMinV);
+                const clampedX = clamp(m.x, p.x - m.w + edgeMinH, p.x + p.w - edgeMinH);
+                fallbackCandidates.push(
+                    { x: p.x + p.w, y: clampedY },
+                    { x: p.x - m.w, y: clampedY },
+                    { x: clampedX, y: p.y + p.h },
+                    { x: clampedX, y: p.y - m.h },
+                );
+            }
+            tryCandidates(primaryCandidates);
+            if (!bestSnap) {
+                tryCandidates(fallbackCandidates);
             }
             if (bestSnap) {
                 m.x = bestSnap.x;
@@ -191,6 +225,18 @@ export function validateDesktopLayout(size, maxDimension = 8192) {
             s.x + s.serverWidth > size.serverWidth ||
             s.y + s.serverHeight > size.serverHeight) {
             return false;
+        }
+        for (let j = i + 1; j < size.screens.length; j++) {
+            const other = size.screens[j];
+            if (!other ||
+                !Number.isInteger(other.x) || !Number.isInteger(other.y) ||
+                !Number.isInteger(other.serverWidth) || !Number.isInteger(other.serverHeight)) {
+                return false;
+            }
+            if (s.x < other.x + other.serverWidth && s.x + s.serverWidth > other.x &&
+                s.y < other.y + other.serverHeight && s.y + s.serverHeight > other.y) {
+                return false;
+            }
         }
     }
     return true;

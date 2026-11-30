@@ -321,8 +321,12 @@ export default class Display {
         this._screens[i].height = this._screens[i].containerHeight;
 
         //calculate server-side and client-side resolution of each screen
-        let width = max_width || this._screens[i].containerWidth;
-        let height = max_height || this._screens[i].containerHeight;
+        const rawMaxW = Number(max_width);
+        const rawMaxH = Number(max_height);
+        const parsedMaxW = (Number.isFinite(rawMaxW) && rawMaxW > 0) ? Math.floor(rawMaxW) : 0;
+        const parsedMaxH = (Number.isFinite(rawMaxH) && rawMaxH > 0) ? Math.floor(rawMaxH) : 0;
+        let width = parsedMaxW || this._screens[i].containerWidth;
+        let height = parsedMaxH || this._screens[i].containerHeight;
         let scale = 1;
 
         //max the resolution of a single screen to 1280
@@ -333,7 +337,7 @@ export default class Display {
                 disableScaling ||
                 (this._screens[i].serverReportedWidth !== this._screens[i].serverWidth || this._screens[i].serverReportedHeight !== this._screens[i].serverHeight)
             ) &&
-            (!max_width && !max_height)
+            (!parsedMaxW && !parsedMaxH)
         ) {
             height = this._screens[i].serverReportedHeight;
             width = this._screens[i].serverReportedWidth;
@@ -366,8 +370,8 @@ export default class Display {
             Log.Info('Small device with hDPI screen detected, auto scaling at ' + scaleRatio + ' to ' + width + 'x' + height);
         }
 
-        const safeW = width > 0 ? width : 0;
-        const safeH = height > 0 ? height : 0;
+        const safeW = (Number.isFinite(width) && width > 0) ? Math.floor(width) : 0;
+        const safeH = (Number.isFinite(height) && height > 0) ? Math.floor(height) : 0;
         let clientServerRatioH = (safeH > 0 && this._screens[i].containerHeight > 0)
             ? (this._screens[i].containerHeight / safeH) : 1;
         let clientServerRatioW = (safeW > 0 && this._screens[i].containerWidth > 0)
@@ -399,6 +403,9 @@ export default class Display {
             height: screen.height,
             serverWidth: screen.serverWidth,
             serverHeight: screen.serverHeight,
+            serverReportedWidth: screen.serverReportedWidth,
+            serverReportedHeight: screen.serverReportedHeight,
+            serverScreenId: screen.serverScreenId,
             scale: screen.scale,
             x2: screen.x2,
             y2: screen.y2
@@ -489,7 +496,10 @@ export default class Display {
                 }
             }
         }
-        return { x, y };
+        return {
+            x: Math.min(65535, Math.max(0, Math.round(x))),
+            y,
+        };
     }
 
     addScreen(screenID, width, height, pixelRatio, containerHeight, containerWidth, scale, serverWidth, serverHeight, x, y, windowId, preservePosition = false) {
@@ -499,17 +509,32 @@ export default class Display {
         if (this._disposed) {
             return false;
         }
-        if (!Number.isFinite(serverWidth) || !Number.isFinite(serverHeight) ||
-            serverWidth <= 0 || serverHeight <= 0 ||
-            serverWidth > MAX_FB_DIMENSION || serverHeight > MAX_FB_DIMENSION) {
+        const normServerW = Math.floor(Number(serverWidth));
+        const normServerH = Math.floor(Number(serverHeight));
+        if (!Number.isFinite(normServerW) || !Number.isFinite(normServerH) ||
+            normServerW <= 0 || normServerH <= 0 ||
+            normServerW > MAX_FB_DIMENSION || normServerH > MAX_FB_DIMENSION) {
             Log.Warn("Invalid screen dimensions for secondary monitor.");
             return false;
         }
+        serverWidth = normServerW;
+        serverHeight = normServerH;
         if (containerHeight === 0 || containerWidth === 0 || pixelRatio === 0) {
             Log.Warn("Invalid screen configuration.");
         }
         // A new or reattached screen has not received the current watermark yet
         this._lastTransparentRectId = "";
+
+        if (windowId) {
+            for (let i = this._screens.length - 1; i >= 1; i--) {
+                const candidate = this._screens[i];
+                if (candidate.screenID !== screenID &&
+                    UI.registeredWindows.get(candidate.screenID) === windowId) {
+                    this.removeScreen(candidate.screenID);
+                }
+            }
+        }
+
         let screenIdx = -1;
 
         //Does the screen already exist?
@@ -716,10 +741,20 @@ export default class Display {
             }
             if (removed) {
                 this._lastTransparentRectId = "";
+                let droppedWebRTCQueue = false;
                 for (const idx of Array.from(this._webrtcRelayQueue.keys())) {
                     if (idx >= removedIndex) {
                         this._webrtcRelayQueue.delete(idx);
+                        droppedWebRTCQueue = true;
                     }
+                }
+                if (this._rfb && this._rfb._decoders) {
+                    for (const dec of Object.values(this._rfb._decoders)) {
+                        dec?.resetScreensFrom?.(removedIndex);
+                    }
+                }
+                if (droppedWebRTCQueue && this._screens.length > removedIndex) {
+                    this._rfb?._webrtc?.requestOffersForSecondaryScreens?.();
                 }
                 if (removedServerScreenId !== null && this._rfb && Array.isArray(this._rfb._knownServerScreenIds)) {
                     const stillInUse = this._screens.some(s => s.serverScreenId === removedServerScreenId);
@@ -1295,10 +1330,15 @@ export default class Display {
     }
 
     drawVideoFrame(videoFrame, x, y, width, height) {
+        if (!this._renderer) {
+            try { videoFrame?.close?.(); } catch (e) {}
+            return;
+        }
         try {
-            this._renderer?.drawVideoFrame(videoFrame, x, y, width, height);
+            this._renderer.drawVideoFrame(videoFrame, x, y, width, height);
         } catch (error) {
             Log.Error('Invalid video frame received. ', error);
+            try { videoFrame?.close?.(); } catch (e) {}
         }
     }
 
@@ -2058,7 +2098,10 @@ export default class Display {
     }
 
     _handleEncodedFrame(e) {
-        if (e.data && e.data.webrtc) {
+        if (this._disposed || !e || !e.data) {
+            return;
+        }
+        if (e.data.webrtc) {
             const w = e.data.webrtc;
             if (this._rfb &&
                 this._rfb._webrtc &&
@@ -2082,6 +2125,11 @@ export default class Display {
             }
             this._localDecoder = new VideoDecoder({
                 output: (frame) => {
+                    if (this._disposed || !this._renderer) {
+                        this._localDecoderMeta.delete(frame.timestamp);
+                        try { frame.close(); } catch (err) {}
+                        return;
+                    }
                     const meta = this._localDecoderMeta.get(frame.timestamp);
                     this._localDecoderMeta.delete(frame.timestamp);
                     if (meta) {
@@ -2117,11 +2165,17 @@ export default class Display {
 
         const ts = ++this._localDecoderTs;
         this._localDecoderMeta.set(ts, { x, y, width, height, frameId });
-        this._localDecoder.decode(new EncodedVideoChunk({
-            type: keyFrame ? 'key' : 'delta',
-            data,
-            timestamp: ts,
-        }));
+        try {
+            this._localDecoder.decode(new EncodedVideoChunk({
+                type: keyFrame ? 'key' : 'delta',
+                data,
+                timestamp: ts,
+            }));
+        } catch (err) {
+            Log.Error('Secondary VideoDecoder decode error:', err);
+            this._localDecoderMeta.delete(ts);
+            this._localDecoderNeedKey = true;
+        }
     }
 
     _processRectScreens(rect) {

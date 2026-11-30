@@ -123,10 +123,6 @@ const UI = {
             const windowId = UI._getWindowId();
 
             if (!UI._terminatingFromPrimary) {
-                if (UI.rfb && windowId) {
-                    // This is a secondary display - unregister it without disconnecting main session
-                    UI.rfb._unregisterSecondaryDisplay();
-                }
                 if (UI.controlChannel && windowId) {
                     try {
                         UI.controlChannel.postMessage({
@@ -135,6 +131,10 @@ const UI = {
                             screenID: UI.screenID || (UI.screen && UI.screen.screenID) || null,
                         });
                     } catch (err) {}
+                }
+                if (UI.rfb && windowId) {
+                    // This is a secondary display - unregister it without disconnecting main session
+                    UI.rfb._unregisterSecondaryDisplay();
                 }
             }
             if (UI.controlChannel) {
@@ -285,6 +285,9 @@ const UI = {
                 const rawTopStr = params.get('targetTop');
                 const hasTargetCoords = rawLeftStr !== null && rawLeftStr.trim() !== '' &&
                     rawTopStr !== null && rawTopStr.trim() !== '';
+                const hadTargetParams = hasAutoConnect ||
+                    params.has('targetLeft') || params.has('targetTop') ||
+                    params.has('targetWidth') || params.has('targetHeight');
                 if (hasAutoConnect) {
                     params.delete('autoConnect');
                 }
@@ -330,7 +333,7 @@ const UI = {
                         }
                     }
                 }
-                if ((hasAutoConnect || hasTargetCoords) &&
+                if (hadTargetParams &&
                     window.history && typeof window.history.replaceState === 'function') {
                     const qs = params.toString();
                     const safePathname = String(window.location.pathname || '/').replace(/^\/+/, '/');
@@ -464,9 +467,8 @@ const UI = {
                 break;
             case 'terminate':
                 UI._terminatingFromPrimary = true;
-                if (!UI.rfb) {
-                    try { window.close(); } catch (e) {}
-                }
+                UI.disconnect(false);
+                try { window.close(); } catch (e) {}
                 break;
             case 'probe_secondaries':
                 if (UI.autoReattach || UI.rfb || (UI._getWindowId() && window.localStorage.getItem('autoPlacement') === null)) {
@@ -489,7 +491,7 @@ const UI = {
                         if (activePrimaryId && incomingPrimaryId && activePrimaryId === incomingPrimaryId) {
                             break;
                         }
-                        UI.disconnect(UI._registrationConfirmed);
+                        UI.disconnect(true);
                     }
                     UI._pendingPrimaryScreenID = incomingPrimaryId;
                     UI.lastPrimaryScreenID = incomingPrimaryId;

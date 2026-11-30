@@ -751,18 +751,31 @@ export default class RFB extends EventTargetMixin {
         this._pendingApplyVideoRes = true;
     }
 
+    _normalizeForcedDimension(value) {
+        if (value === null || value === undefined || value === '' || value === false) {
+            return null;
+        }
+        const num = Number(value);
+        if (!Number.isFinite(num) || num <= 0) {
+            return null;
+        }
+        return Math.min(MAX_FB_DIMENSION, Math.floor(num));
+    }
+
     get forcedResolutionX() { return this._forcedResolutionX; }
     set forcedResolutionX(value) {
-        if (value !== this._forcedResolutionX) {
-            this._forcedResolutionX = value;
+        const normalized = this._normalizeForcedDimension(value);
+        if (normalized !== this._forcedResolutionX) {
+            this._forcedResolutionX = normalized;
             this._pendingApplyResolutionChange = true;
         }
     }
 
     get forcedResolutionY() { return this._forcedResolutionY; }
     set forcedResolutionY(value) {
-        if (value !== this._forcedResolutionY) {
-            this._forcedResolutionY = value;
+        const normalized = this._normalizeForcedDimension(value);
+        if (normalized !== this._forcedResolutionY) {
+            this._forcedResolutionY = normalized;
             this._pendingApplyResolutionChange = true;
         }
     }
@@ -946,26 +959,45 @@ export default class RFB extends EventTargetMixin {
 
             //check plan for validity
             let minX = Number.MAX_SAFE_INTEGER, minY = Number.MAX_SAFE_INTEGER;
+            let maxX = 0, maxY = 0;
             const seenIds = new Set();
+            const fullById = new Map(fullPlan.screens.map(fs => [fs.screenID, fs]));
+            const plannedRects = [];
 
             for (let i = 0; i < screenPlan.screens.length; i++) {
                 const s = screenPlan.screens[i];
-                if (!s || !Number.isFinite(s.x) || !Number.isFinite(s.y) ||
+                if (!s || !Number.isInteger(s.x) || !Number.isInteger(s.y) ||
                     s.x < 0 || s.y < 0 || s.x > 65535 || s.y > 65535) {
                     throw new Error("Screen plan invalid, improper coordinates provided.");
                 }
-                if (!fullPlan.screens.some(fs => fs.screenID === s.screenID)) {
+                const fs = fullById.get(s.screenID);
+                if (!fs) {
                     throw new Error("Screen plan contained unregistered screen.");
                 }
                 if (seenIds.has(s.screenID)) {
                     throw new Error("Screen plan contained duplicate screens.");
                 }
                 seenIds.add(s.screenID);
+                const w = Number.isInteger(s.serverWidth) && s.serverWidth > 0 ? s.serverWidth : fs.serverWidth;
+                const h = Number.isInteger(s.serverHeight) && s.serverHeight > 0 ? s.serverHeight : fs.serverHeight;
+                for (let j = 0; j < plannedRects.length; j++) {
+                    const other = plannedRects[j];
+                    if (s.x < other.x + other.w && s.x + w > other.x &&
+                        s.y < other.y + other.h && s.y + h > other.y) {
+                        throw new Error("Screen plan invalid, screens overlap.");
+                    }
+                }
+                plannedRects.push({ x: s.x, y: s.y, w, h });
                 minX = Math.min(minX, s.x);
                 minY = Math.min(minY, s.y);
+                maxX = Math.max(maxX, s.x + w);
+                maxY = Math.max(maxY, s.y + h);
             }
             if (minX !== 0 || minY !== 0) {
                 throw new Error("Screen plan invalid, improper coordinates provided.");
+            }
+            if (maxX > MAX_FB_DIMENSION || maxY > MAX_FB_DIMENSION) {
+                throw new Error("Screen plan exceeds maximum framebuffer dimensions.");
             }
             if (screenPlan.screens.length > fullPlan.screens.length) {
                 throw new Error("Screen plan contained more screens then there are registered.")
@@ -1590,13 +1622,6 @@ export default class RFB extends EventTargetMixin {
         this._webrtc._teardownAllWebRTCScreens();
         if (this._isPrimaryDisplay) {
             this._sock.close();
-        } else {
-            if (this._primaryDisplayChannel) {
-                this._primaryDisplayChannel.postMessage({eventType: 'unregister', screenID: this._display.screenID})
-                this._primaryDisplayChannel.removeEventListener('message', this._handleSecondaryDisplayMessage);
-                this._primaryDisplayChannel.close();
-                this._primaryDisplayChannel = null;
-            }
         }
 
         try {
@@ -5152,13 +5177,14 @@ export default class RFB extends EventTargetMixin {
             if (primaryRect) {
                 this._display.applyServerResolution(primaryRect.width, primaryRect.height, 0);
             }
+            let fallbackSecIdx = 1;
             for (let i = 0; i < screenRects.length; i += 1) {
                 if (screenRects[i] === primaryRect) {
                     continue;
                 }
                 const targetIdx = this._display.screens.findIndex(s => s.serverScreenId === screenRects[i].id);
-                const idx = targetIdx > 0 ? targetIdx : i;
-                if (idx > 0) {
+                const idx = targetIdx > 0 ? targetIdx : fallbackSecIdx++;
+                if (idx > 0 && idx < this._display.screens.length) {
                     this._display.applyServerResolution(screenRects[i].width, screenRects[i].height, idx);
                 }
             }

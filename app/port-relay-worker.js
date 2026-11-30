@@ -66,9 +66,12 @@ self.onconnect = function (e) {
 
         if (room.primaryPort && room.secondaryPort) {
             const {port1, port2} = new MessageChannel();
-            room.primaryPort.postMessage({type: 'port', screenIndex, screenID, port: port1}, [port1]);
-            room.secondaryPort.postMessage({type: 'port', screenIndex, screenID, port: port2}, [port2]);
-            rooms.delete(roomKey);
+            try {
+                room.primaryPort.postMessage({type: 'port', screenIndex, screenID, port: port1}, [port1]);
+                room.secondaryPort.postMessage({type: 'port', screenIndex, screenID, port: port2}, [port2]);
+            } finally {
+                rooms.delete(roomKey);
+            }
         }
     };
 };

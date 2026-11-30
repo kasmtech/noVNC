@@ -1,0 +1,1879 @@
+const expect = chai.expect;
+
+import RFB from '../core/rfb.js';
+import KasmVideoDecoder from '../core/decoders/kasmvideo.js';
+import { encodings } from '../core/encodings.js';
+import UI from '../app/ui.js';
+import ScreenUI from '../app/ui_screen.js';
+import FakeWebSocket from './fake.websocket.js';
+
+describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', function () {
+    "use strict";
+
+    let clock;
+    let raf;
+    let container;
+    let rfbs;
+    let displays;
+
+    function createBroadcastChannelBus() {
+        const channelsByName = new Map();
+
+        class MockBroadcastChannel {
+            constructor(name) {
+                this.name = name;
+                this._listeners = new Set();
+                this._closed = false;
+                if (!channelsByName.has(name)) {
+                    channelsByName.set(name, new Set());
+                }
+                channelsByName.get(name).add(this);
+            }
+
+            addEventListener(type, fn) {
+                if (type === 'message') {
+                    this._listeners.add(fn);
+                }
+            }
+
+            removeEventListener(type, fn) {
+                if (type === 'message') {
+                    this._listeners.delete(fn);
+                }
+            }
+
+            postMessage(data) {
+                if (this._closed) {
+                    throw new Error(`BroadcastChannel ${this.name} is closed`);
+                }
+                const peers = Array.from(channelsByName.get(this.name) || []);
+                for (const peer of peers) {
+                    if (peer === this || peer._closed) continue;
+                    const event = { data: structuredCloneSafe(data) };
+                    for (const fn of Array.from(peer._listeners)) {
+                        fn(event);
+                    }
+                    if (typeof peer.onmessage === 'function') {
+                        peer.onmessage(event);
+                    }
+                }
+            }
+
+            close() {
+                this._closed = true;
+                this._listeners.clear();
+                const set = channelsByName.get(this.name);
+                if (set) {
+                    set.delete(this);
+                }
+            }
+        }
+
+        return { MockBroadcastChannel, channelsByName };
+    }
+
+    function structuredCloneSafe(val) {
+        if (val === null || typeof val !== 'object') return val;
+        if (val instanceof ArrayBuffer) return val.slice(0);
+        if (ArrayBuffer.isView(val)) {
+            return new val.constructor(val.buffer.slice(val.byteOffset, val.byteOffset + val.byteLength));
+        }
+        if (Array.isArray(val)) return val.map(structuredCloneSafe);
+        const out = {};
+        for (const k of Object.keys(val)) {
+            out[k] = structuredCloneSafe(val[k]);
+        }
+        return out;
+    }
+
+    function makePrimaryRFB(width = 1920, height = 1080) {
+        const touchInput = document.createElement('textarea');
+        touchInput.id = 'noVNC_keyboardinput';
+        const host = document.createElement('div');
+        Object.defineProperty(host, 'offsetWidth', { value: width, configurable: true });
+        Object.defineProperty(host, 'offsetHeight', { value: height, configurable: true });
+        host.getBoundingClientRect = () => ({ left: 0, top: 0, width, height });
+        container.appendChild(host);
+
+        const rfb = new RFB(host, touchInput, 'wss://host:8444/websockify', {}, undefined, true);
+        clock.tick();
+        rfb._sock._websocket._open();
+        rfb._fbWidth = width;
+        rfb._fbHeight = height;
+        rfb._fbDepth = 24;
+        rfb._supportsSetDesktopSize = true;
+        rfb._resizeSession = true;
+        rfb._screenSize();
+        rfb._updateConnectionState('connected');
+        rfbs.push(rfb);
+        return rfb;
+    }
+
+    function makeSecondaryRFB(width = 1280, height = 720) {
+        const touchInput = document.createElement('textarea');
+        touchInput.id = 'noVNC_keyboardinput';
+        const host = document.createElement('div');
+        Object.defineProperty(host, 'offsetWidth', { value: width, configurable: true });
+        Object.defineProperty(host, 'offsetHeight', { value: height, configurable: true });
+        host.getBoundingClientRect = () => ({ left: 0, top: 0, width, height });
+        container.appendChild(host);
+
+        const rfb = new RFB(host, touchInput, '', {}, undefined, false);
+        rfb._resizeSession = true;
+        rfbs.push(rfb);
+        return rfb;
+    }
+
+    beforeEach(function () {
+        FakeWebSocket.replace();
+        clock = sinon.useFakeTimers(Date.now());
+        raf = window.requestAnimationFrame;
+        window.requestAnimationFrame = (cb) => setTimeout(cb, 0);
+        container = document.createElement('div');
+        document.body.appendChild(container);
+        rfbs = [];
+        displays = [];
+        const bus = createBroadcastChannelBus();
+        globalThis.__origBroadcastChannel = globalThis.BroadcastChannel;
+        globalThis.BroadcastChannel = bus.MockBroadcastChannel;
+        if (typeof window !== 'undefined') {
+            window.BroadcastChannel = bus.MockBroadcastChannel;
+        }
+    });
+
+    afterEach(function () {
+        for (const rfb of rfbs) {
+            try {
+                if (rfb._rfbConnectionState !== 'disconnected') {
+                    rfb.disconnect(false);
+                }
+            } catch (e) {}
+        }
+        for (const d of displays) {
+            try { d.dispose(); } catch (e) {}
+        }
+        UI.rfb = undefined;
+        UI.monitors = [];
+        UI.sortedMonitors = [];
+        UI.registeredWindows = new Map([['primary', 'primary']]);
+        UI.displayWindows = new Map([['primary', 'primary']]);
+        UI.savedMonitorLayout.clear();
+        UI.savedServerScreens = { primaryServerScreenId: null, knownServerScreenIds: [] };
+        UI._restoringMonitorLayout = false;
+        try { window.sessionStorage?.clear(); } catch (e) {}
+        try { ScreenUI.disconnect(false); } catch (e) {}
+        ScreenUI.autoReattach = false;
+        ScreenUI.lastPrimaryScreenID = null;
+        ScreenUI.screen = {};
+        ScreenUI.screenID = null;
+        if (ScreenUI.controlChannel) {
+            try { ScreenUI.controlChannel.close(); } catch (e) {}
+            ScreenUI.controlChannel = null;
+        }
+        ScreenUI._controlChannelCtor = null;
+        ScreenUI._cachedWindowId = null;
+        ScreenUI._terminatingFromPrimary = false;
+        UI.rfb = undefined;
+        UI.connected = false;
+        UI._probedSecondaries = new Map();
+        UI._unloadingPrimary = false;
+        if (UI._discoveryChannel) {
+            try { UI._discoveryChannel.close(); } catch (e) {}
+            UI._discoveryChannel = null;
+        }
+        UI._discoveryChannelCtor = null;
+        if (container && container.parentNode) {
+            container.parentNode.removeChild(container);
+        }
+        globalThis.BroadcastChannel = globalThis.__origBroadcastChannel;
+        if (typeof window !== 'undefined') {
+            window.BroadcastChannel = globalThis.__origBroadcastChannel;
+        }
+        window.requestAnimationFrame = raf;
+        clock.restore();
+        FakeWebSocket.restore();
+    });
+
+    it('should guard secondarydisconnected to primary and close _controlChannel on disconnect', function () {
+        const primary = makePrimaryRFB();
+        const secondary1 = makeSecondaryRFB();
+        const secondary2 = makeSecondaryRFB();
+
+        secondary1.attachSecondaryDisplay(null);
+        secondary2.attachSecondaryDisplay(null);
+
+        const eventsOnSecondary2 = [];
+        const observerChannel = new BroadcastChannel(primary.connectionID);
+        observerChannel.addEventListener('message', (ev) => {
+            eventsOnSecondary2.push(ev.data.eventType);
+        });
+
+        // Disconnecting a single secondary must NOT broadcast secondarydisconnected
+        secondary1.disconnect(true);
+        expect(eventsOnSecondary2).to.include('unregister');
+        expect(eventsOnSecondary2).to.not.include('secondarydisconnected');
+        expect(secondary1._controlChannel).to.be.null;
+
+        // Disconnecting primary MUST broadcast secondarydisconnected
+        primary.disconnect();
+        expect(eventsOnSecondary2).to.include('secondarydisconnected');
+        expect(primary._controlChannel).to.be.null;
+        observerChannel.close();
+    });
+
+    it('should not send unregister when secondary disconnects due to primary disconnect', function () {
+        const primary = makePrimaryRFB();
+        const secondary = makeSecondaryRFB();
+        secondary.attachSecondaryDisplay(null);
+
+        const seenEvents = [];
+        const spyChannel = new BroadcastChannel(primary.connectionID);
+        spyChannel.addEventListener('message', (ev) => seenEvents.push(ev.data.eventType));
+
+        // Primary disconnect notifies secondaries
+        secondary.disconnect(false);
+        expect(seenEvents).to.not.include('unregister');
+        expect(secondary._rfbConnectionState).to.equal('disconnected');
+        spyChannel.close();
+    });
+
+    it('should broadcast primaryconnected and complete reattach with confirmation and encodings', function () {
+        const primary = makePrimaryRFB(1920, 1080);
+        const secondary = makeSecondaryRFB(1280, 720);
+
+        const firstScreen = secondary.attachSecondaryDisplay(null);
+        expect(primary._display.screens.length).to.equal(2);
+        expect(secondary._display.screenIndex).to.equal(1);
+
+        // Simulate primary disconnect, then secondary disconnect without unregistering
+        primary.disconnect();
+        secondary.disconnect(false);
+
+        // Reconnect primary
+        const primary2 = makePrimaryRFB(1920, 1080);
+        const sendEncodingsSpy = sinon.spy(primary2, '_sendEncodings');
+        const reattachedEvents = [];
+        primary2.addEventListener('screenregistered', (e) => reattachedEvents.push(e.detail));
+
+        // Reattach secondary with preserved prior coordinates
+        const secondary2 = makeSecondaryRFB(1280, 720);
+        const priorScreen = { ...firstScreen, x: 1920, y: 240 };
+        const newScreen = secondary2.reattachSecondaryDisplay(priorScreen, null);
+
+        // reattachSecondaryDisplay must return the new RFB's screen, not the stale arg
+        expect(newScreen).to.not.equal(priorScreen);
+        expect(newScreen.screenID).to.equal(secondary2._display.screenID);
+
+        // Primary should have added the reattached screen at (1920, 240), confirmed it, and resent encodings
+        expect(primary2._display.screens.length).to.equal(2);
+        expect(primary2._display.screens[1].x).to.equal(1920);
+        expect(primary2._display.screens[1].y).to.equal(240);
+        expect(primary2._display.screens[1].y2).to.equal(240 + 720);
+        expect(sendEncodingsSpy.calledOnce).to.equal(true);
+        expect(secondary2._display.screenIndex).to.equal(1);
+        expect(secondary2._display.screens[0].x).to.equal(1920);
+        expect(secondary2._display.screens[0].y).to.equal(240);
+        expect(reattachedEvents.length).to.equal(1);
+        expect(reattachedEvents[0].reattach).to.equal(true);
+    });
+
+    it('should preserve custom (x, y) in Display.addScreen when preservePosition is true and normalize on removeScreen', function () {
+        const primary = makePrimaryRFB(1920, 1080);
+        const d = primary._display;
+
+        // Initial add (preservePosition = false) pushes to far right with y=0
+        const idx1 = d.addScreen('sec-1', 1280, 720, 1, 720, 1280, 1, 1280, 720, 0, 0, 'win-1', false);
+        expect(idx1).to.equal(1);
+        expect(d.screens[1].x).to.equal(1920);
+        expect(d.screens[1].y).to.equal(0);
+
+        // Remove and re-add with preservePosition = true and custom (x, y)
+        expect(d.removeScreen('sec-1')).to.equal(true);
+        const idx2 = d.addScreen('sec-2', 1280, 720, 1, 720, 1280, 1, 1280, 720, 500, 1080, 'win-1', true);
+        expect(idx2).to.equal(1);
+        expect(d.screens[1].x).to.equal(500);
+        expect(d.screens[1].y).to.equal(1080);
+        expect(d.screens[1].x2).to.equal(1780);
+        expect(d.screens[1].y2).to.equal(1800);
+
+        // Shift primary right via applyScreenPlan (secondary on left)
+        const changed = d.applyScreenPlan({
+            screens: [
+                { screenID: d.screenID, x: 1280, y: 0 },
+                { screenID: 'sec-2', x: 0, y: 0 },
+            ]
+        });
+        expect(changed).to.equal(true);
+        expect(d.screens[0].x).to.equal(1280);
+        expect(d.screens[1].x).to.equal(0);
+
+        // Removing the left secondary should normalize primary back to (0, 0)
+        expect(d.removeScreen('sec-2')).to.equal(true);
+        expect(d.screens[0].x).to.equal(0);
+        expect(d.screens[0].y).to.equal(0);
+    });
+
+    it('should relay Canvas2D rects and encoded H.264 frames cleanly after reattach', async function () {
+        const primary = makePrimaryRFB(1920, 1080);
+        const secondary = makeSecondaryRFB(1280, 720);
+
+        const s1 = secondary.attachSecondaryDisplay(null);
+        // Drain SharedWorker MessagePort handoff
+        for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+        clock.tick(10);
+
+        // Disconnect primary & secondary
+        primary.disconnect();
+        secondary.disconnect(false);
+
+        // Reconnect primary & reattach secondary
+        const primary2 = makePrimaryRFB(1920, 1080);
+        const secondary2 = makeSecondaryRFB(1280, 720);
+        secondary2.reattachSecondaryDisplay({ ...s1, x: 1920, y: 120 }, null);
+        for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+        clock.tick(10);
+
+        // Verify BroadcastChannel Canvas2D rect relay to reattached secondary
+        const fillSpy = sinon.spy(secondary2._display._renderer, 'fillRect');
+        primary2._display.fillRect(1930, 150, 40, 30, [255, 0, 0], 1, false);
+        primary2._display.flip(1, 2);
+        clock.tick(20);
+        expect(fillSpy.calledOnce).to.equal(true);
+        expect(fillSpy.firstCall.args.slice(0, 4)).to.deep.equal([10, 30, 40, 30]);
+
+        // Verify SharedWorker encodedFramePort relay for H.264 frames after reattach using real _handleEncodedFrame
+        expect(primary2._display.screens[1].encodedFramePort).to.not.be.null;
+        expect(secondary2._display._encodedFramePort).to.not.be.null;
+
+        const decodedCalls = [];
+        const origVideoDecoder = globalThis.VideoDecoder;
+        const origEncodedChunk = globalThis.EncodedVideoChunk;
+        globalThis.EncodedVideoChunk = class MockEncodedVideoChunk {
+            constructor(init) { Object.assign(this, init); }
+        };
+        globalThis.VideoDecoder = class MockVideoDecoder {
+            constructor({ output }) { this._output = output; }
+            configure() {}
+            decode(chunk) {
+                decodedCalls.push(chunk);
+                this._output({
+                    timestamp: chunk.timestamp,
+                    displayWidth: 640,
+                    displayHeight: 480,
+                    codedWidth: 640,
+                    codedHeight: 480,
+                    close() {}
+                });
+            }
+            close() {}
+        };
+        const drawVideoSpy = sinon.spy(secondary2._display, 'drawVideoFrame');
+        try {
+            const decoder = new KasmVideoDecoder(primary2, primary2._display);
+            const payload = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x65, 0x88]);
+            const sock = {
+                rQwait() { return false; },
+                rQshift8() { return 0; },
+                rQshift32() { return 0; },
+                rQshiftBytes() { return new Uint8Array(0); }
+            };
+            decoder._readData = () => [1, encodings.pseudoEncodingStreamingModeAVC, payload];
+            const ok = decoder._processVideoFrameRect(1, 1, 1940, 140, 640, 480, sock, primary2._display, 24, 2);
+            expect(ok).to.equal(true);
+            for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r));
+            expect(decodedCalls.length).to.equal(1);
+            expect(drawVideoSpy.calledOnce).to.equal(true);
+            expect(drawVideoSpy.firstCall.args.slice(1, 5)).to.deep.equal([20, 20, 640, 480]);
+        } finally {
+            globalThis.VideoDecoder = origVideoDecoder;
+            globalThis.EncodedVideoChunk = origEncodedChunk;
+        }
+    });
+
+    it('should restore custom arranged (x, y) layouts including shifted primary in UI on reconnect', function () {
+        // Set up Displays canvas dimensions (12x scale preview canvas)
+        const mmCanvas = document.getElementById('noVNC_multiMonitorWidget');
+        mmCanvas.width = 600;
+        mmCanvas.height = 400;
+
+        UI.savedMonitorLayout.clear();
+        window.sessionStorage.clear();
+        UI.registeredWindows = new Map([['primary', 'primary']]);
+        UI.displayWindows = new Map([['primary', 'primary'], ['win-left', { closed: false }], ['win-right', { closed: false }]]);
+
+        // Initial connect: Primary 1920x1080 + Secondary Left 1280x720 + Secondary Right 1600x900
+        const primary1 = makePrimaryRFB(1920, 1080);
+        UI.rfb = primary1;
+        primary1.addEventListener('screenregistered', UI.screenRegistered);
+
+        primary1._display.addScreen('s-left-1', 1280, 720, 1, 720, 1280, 1, 1280, 720, 0, 0, 'win-left', false);
+        primary1._display.addScreen('s-right-1', 1600, 900, 1, 900, 1600, 1, 1600, 900, 0, 0, 'win-right', false);
+
+        // User arranges: Secondary Left at (0, 0), Primary shifted to (1280, 0), Secondary Right at (3200, 180)
+        const arrangedPlan = {
+            serverWidth: 4800,
+            serverHeight: 1080,
+            screens: [
+                { screenID: primary1._display.screenID, serverWidth: 1920, serverHeight: 1080, x: 1280, y: 0 },
+                { screenID: 's-left-1', serverWidth: 1280, serverHeight: 720, x: 0, y: 0 },
+                { screenID: 's-right-1', serverWidth: 1600, serverHeight: 900, x: 3200, y: 180 },
+            ]
+        };
+        UI.initMonitors(arrangedPlan);
+        UI.setScreenPlan();
+
+        expect(UI.savedMonitorLayout.get('primary')).to.deep.equal({ x: 1280, y: 0 });
+        expect(UI.savedMonitorLayout.get('win-left')).to.deep.equal({ x: 0, y: 0 });
+        expect(UI.savedMonitorLayout.get('win-right')).to.deep.equal({ x: 3200, y: 180 });
+
+        // Disconnect primary (simulate timeout)
+        primary1.disconnect();
+        UI.rfb = undefined;
+        UI.monitors = [];
+        UI.sortedMonitors = [];
+
+        // Reconnect primary (fresh RFB, Primary starts at (0, 0))
+        const primary2 = makePrimaryRFB(1920, 1080);
+        UI.rfb = primary2;
+        UI.registeredWindows = new Map([['primary', 'primary']]);
+        primary2.addEventListener('screenregistered', UI.screenRegistered);
+
+        // Staggered reattach: win-right reattaches BEFORE win-left!
+        const secRight = makeSecondaryRFB(1600, 900);
+        window.location.search = '?windowId=win-right';
+        secRight.reattachSecondaryDisplay({ screenID: 'old-r', x: 3200, y: 180 }, null);
+        window.location.search = '';
+        // Temporarily normalized to [primary (0,0), win-right (1920,180)], WITHOUT clobbering savedMonitorLayout
+        expect(primary2._display.screens[0].x).to.equal(0);
+        expect(primary2._display.screens[1].x).to.equal(1920);
+        expect(primary2._display.screens[1].y).to.equal(180);
+        expect(UI.savedMonitorLayout.get('primary')).to.deep.equal({ x: 1280, y: 0 });
+
+        // Now win-left reattaches (simulate windowId via direct reattach message)
+        const secLeft = makeSecondaryRFB(1280, 720);
+        window.location.search = '?windowId=win-left';
+        secLeft.reattachSecondaryDisplay({ screenID: 'old-l', x: 0, y: 0 }, null);
+        window.location.search = '';
+
+        // Full 3-monitor layout must be accurately restored: win-left (0,0), primary (1280,0), win-right (3200,180)
+        expect(primary2._display.screens[0].x).to.equal(1280);
+        expect(primary2._display.screens[0].y).to.equal(0);
+        expect(primary2._display.screens[1].x).to.equal(3200);
+        expect(primary2._display.screens[1].y).to.equal(180);
+        expect(primary2._display.screens[2].x).to.equal(0);
+        expect(primary2._display.screens[2].y).to.equal(0);
+
+        // Also test ScreenUI control channel resilience and auto-reattach
+        ScreenUI.rfb = null;
+        ScreenUI.screen = {};
+        ScreenUI.screenID = null;
+        ScreenUI.autoReattach = false;
+        ScreenUI.lastPrimaryScreenID = null;
+        if (ScreenUI.controlChannel) {
+            ScreenUI.controlChannel.close();
+            ScreenUI.controlChannel = null;
+        }
+        window.location.search = '?windowId=win-screenui';
+        ScreenUI.connect();
+        expect(ScreenUI.autoReattach).to.equal(true);
+        const initialScreenId = ScreenUI.screenID;
+        expect(primary2._display.screens.length).to.equal(4);
+
+        // Primary disconnects -> ScreenUI stays listening on controlChannel and clears UI.rfb without unregistering
+        primary2.disconnect();
+        expect(ScreenUI.rfb).to.be.null;
+        expect(ScreenUI.controlChannel).to.not.be.null;
+        expect(ScreenUI.autoReattach).to.equal(true);
+
+        // Primary reconnects -> automatically broadcasts primaryconnected -> ScreenUI auto-reattaches!
+        const primary3 = makePrimaryRFB(1920, 1080);
+        expect(ScreenUI.rfb).to.not.be.null;
+        expect(ScreenUI.screenID).to.not.equal(initialScreenId);
+        expect(primary3._display.screens.length).to.equal(2);
+        expect(ScreenUI.lastPrimaryScreenID).to.equal(primary3._display.screenID);
+
+        window.location.search = '';
+        ScreenUI.disconnect(false);
+        if (ScreenUI.controlChannel) {
+            ScreenUI.controlChannel.close();
+            ScreenUI.controlChannel = null;
+        }
+    });
+
+    it('should handle above/below layout, partial reattach, unregister pruning, and multi-cycle reconnects', function () {
+        const mmCanvas = document.getElementById('noVNC_multiMonitorWidget');
+        mmCanvas.width = 600;
+        mmCanvas.height = 400;
+
+        UI.savedMonitorLayout.clear();
+        window.sessionStorage.clear();
+        UI.registeredWindows = new Map([['primary', 'primary']]);
+        UI.displayWindows = new Map([['primary', 'primary'], ['win-top', { closed: false }], ['win-bottom', { closed: false }]]);
+
+        const primary1 = makePrimaryRFB(1920, 1080);
+        UI.rfb = primary1;
+        primary1.addEventListener('screenregistered', UI.screenRegistered);
+
+        primary1._display.addScreen('s-top', 1280, 720, 1, 720, 1280, 1, 1280, 720, 0, 0, 'win-top', false);
+        primary1._display.addScreen('s-bot', 1280, 720, 1, 720, 1280, 1, 1280, 720, 0, 0, 'win-bottom', false);
+
+        // Arrange: win-top at (0, 0), Primary at (0, 720), win-bottom at (200, 1800)
+        UI.initMonitors({
+            serverWidth: 1920,
+            serverHeight: 2520,
+            screens: [
+                { screenID: primary1._display.screenID, serverWidth: 1920, serverHeight: 1080, x: 0, y: 720 },
+                { screenID: 's-top', serverWidth: 1280, serverHeight: 720, x: 0, y: 0 },
+                { screenID: 's-bot', serverWidth: 1280, serverHeight: 720, x: 200, y: 1800 },
+            ]
+        });
+        UI.setScreenPlan();
+
+        expect(UI.savedMonitorLayout.get('primary')).to.deep.equal({ x: 0, y: 720 });
+        expect(UI.savedMonitorLayout.get('win-top')).to.deep.equal({ x: 0, y: 0 });
+        expect(UI.savedMonitorLayout.get('win-bottom')).to.deep.equal({ x: 200, y: 1800 });
+
+        // Cycle 1: disconnect & reconnect ONLY win-bottom (win-top closed while disconnected)
+        primary1.disconnect();
+        UI.rfb = undefined;
+        const primary2 = makePrimaryRFB(1920, 1080);
+        UI.rfb = primary2;
+        UI.registeredWindows = new Map([['primary', 'primary']]);
+        primary2.addEventListener('screenregistered', UI.screenRegistered);
+
+        const secBot = makeSecondaryRFB(1280, 720);
+        window.location.search = '?windowId=win-bottom';
+        secBot.reattachSecondaryDisplay({ screenID: 'old-bot', x: 200, y: 1800 }, null);
+        window.location.search = '';
+
+        // Normalized active subset [primary (0, 720), win-bottom (200, 1800)] -> [(0, 0), (200, 1080)]
+        expect(primary2._display.screens[0].x).to.equal(0);
+        expect(primary2._display.screens[0].y).to.equal(0);
+        expect(primary2._display.screens[1].x).to.equal(200);
+        expect(primary2._display.screens[1].y).to.equal(1080);
+
+        // Cycle 2: disconnect & reconnect again (multi-cycle)
+        const sBotScreen = secBot._display.screens[0];
+        primary2.disconnect();
+        secBot.disconnect(false);
+        UI.rfb = undefined;
+
+        const primary3 = makePrimaryRFB(1920, 1080);
+        UI.rfb = primary3;
+        UI.registeredWindows = new Map([['primary', 'primary']]);
+        primary3.addEventListener('screenregistered', UI.screenRegistered);
+
+        const secBot2 = makeSecondaryRFB(1280, 720);
+        window.location.search = '?windowId=win-bottom';
+        secBot2.reattachSecondaryDisplay(sBotScreen, null);
+        window.location.search = '';
+
+        expect(primary3._display.screens[0].y).to.equal(0);
+        expect(primary3._display.screens[1].x).to.equal(200);
+        expect(primary3._display.screens[1].y).to.equal(1080);
+
+        // Explicit secondary close (unregister) removes win-bottom and clears single-monitor saved layout
+        secBot2.disconnect(true);
+        expect(primary3._display.screens.length).to.equal(1);
+        expect(UI.savedMonitorLayout.size).to.equal(0);
+
+        // Stale primary messages while disconnected are ignored
+        primary3.disconnect();
+        primary3._handleControlMessage({
+            data: { eventType: 'reattach', screenID: 'stale', width: 800, height: 600 }
+        });
+        expect(primary3._display.screens.length).to.equal(1);
+        expect(primary3._display._broadcastChannel).to.be.null;
+        expect(secBot2._display._broadcastChannel).to.be.null;
+        expect(secBot2._display._encodedFramePort).to.be.null;
+    });
+
+    it('should preserve L-shaped 3-monitor layout without removeSpaces scrambling and handle duplicate register safely', function () {
+        const mmCanvas = document.getElementById('noVNC_multiMonitorWidget');
+        mmCanvas.width = 600;
+        mmCanvas.height = 400;
+
+        UI.registeredWindows = new Map([['primary', 'primary']]);
+        UI.displayWindows = new Map([['primary', 'primary'], ['win-top', { closed: false }], ['win-side', { closed: false }]]);
+
+        const primary1 = makePrimaryRFB(1920, 1080);
+        UI.rfb = primary1;
+        primary1.addEventListener('screenregistered', UI.screenRegistered);
+
+        primary1._display.addScreen('s-top', 1280, 720, 1, 720, 1280, 1, 1280, 720, 0, 0, 'win-top', false);
+        primary1._display.addScreen('s-side', 1600, 900, 1, 900, 1600, 1, 1600, 900, 0, 0, 'win-side', false);
+
+        // L-shaped layout: win-top at (0, 0), primary at (0, 720), win-side at (1920, 360)
+        UI.initMonitors({
+            serverWidth: 3520,
+            serverHeight: 1800,
+            screens: [
+                { screenID: primary1._display.screenID, serverWidth: 1920, serverHeight: 1080, x: 0, y: 720 },
+                { screenID: 's-top', serverWidth: 1280, serverHeight: 720, x: 0, y: 0 },
+                { screenID: 's-side', serverWidth: 1600, serverHeight: 900, x: 1920, y: 360 },
+            ]
+        });
+        UI.setScreenPlan();
+
+        primary1.disconnect();
+        UI.rfb = undefined;
+
+        const primary2 = makePrimaryRFB(1920, 1080);
+        UI.rfb = primary2;
+        UI.registeredWindows = new Map([['primary', 'primary']]);
+        primary2.addEventListener('screenregistered', UI.screenRegistered);
+
+        const secTop = makeSecondaryRFB(1280, 720);
+        window.location.search = '?windowId=win-top';
+        secTop.reattachSecondaryDisplay({ screenID: 'old-top', x: 0, y: 0 }, null);
+        const secSide = makeSecondaryRFB(1600, 900);
+        window.location.search = '?windowId=win-side';
+        secSide.reattachSecondaryDisplay({ screenID: 'old-side', x: 1920, y: 360 }, null);
+        window.location.search = '';
+
+        // Exact L-shaped coordinates must survive restore intact
+        expect(primary2._display.screens[0].x).to.equal(0);
+        expect(primary2._display.screens[0].y).to.equal(720);
+        expect(primary2._display.screens[1].x).to.equal(0);
+        expect(primary2._display.screens[1].y).to.equal(0);
+        expect(primary2._display.screens[2].x).to.equal(1920);
+        expect(primary2._display.screens[2].y).to.equal(360);
+
+        // Duplicate register message for existing screenID must not throw
+        primary2._handleControlMessage({
+            data: {
+                eventType: 'register',
+                screenID: secTop._display.screenID,
+                windowId: 'win-top',
+                width: 1280, height: 720, pixelRatio: 1,
+                containerHeight: 720, containerWidth: 1280, scale: 1,
+                serverWidth: 1280, serverHeight: 720, x: 0, y: 0, details: {}
+            }
+        });
+        expect(primary2._display.screens.length).to.equal(3);
+
+        // Removing top screen normalizes remaining screens and pushes shifted (x, y) to secSide
+        secTop.disconnect(true);
+        expect(primary2._display.screens[0].y).to.equal(360);
+        expect(primary2._display.screens[1].y).to.equal(0);
+        expect(secSide._display.screens[0].y).to.equal(0);
+    });
+
+    it('should preserve mismatched-height L-shaped layout when opening or refreshing Displays panel', function () {
+        const mmCanvas = document.getElementById('noVNC_multiMonitorWidget');
+        mmCanvas.width = 600;
+        mmCanvas.height = 400;
+
+        UI.registeredWindows = new Map([['primary', 'primary']]);
+        UI.displayWindows = new Map([['primary', 'primary'], ['win-1', { closed: false }], ['win-2', { closed: false }]]);
+
+        const primary1 = makePrimaryRFB(1920, 1200);
+        UI.rfb = primary1;
+        primary1.addEventListener('screenregistered', UI.screenRegistered);
+
+        primary1._display.addScreen('s-1', 1920, 1080, 1, 1080, 1920, 1, 1920, 1080, 1920, 0, 'win-1', true);
+        primary1._display.addScreen('s-2', 1920, 1200, 1, 1200, 1920, 1, 1920, 1200, 0, 1200, 'win-2', true);
+
+        UI.initMonitors({
+            serverWidth: 3840,
+            serverHeight: 2400,
+            screens: [
+                { screenID: primary1._display.screenID, serverWidth: 1920, serverHeight: 1200, x: 0, y: 0 },
+                { screenID: 's-1', serverWidth: 1920, serverHeight: 1080, x: 1920, y: 0 },
+                { screenID: 's-2', serverWidth: 1920, serverHeight: 1200, x: 0, y: 1200 },
+            ]
+        });
+        UI.setScreenPlan();
+
+        // Disconnect and reconnect
+        primary1.disconnect();
+        UI.rfb = undefined;
+        const primary2 = makePrimaryRFB(1920, 1200);
+        UI.rfb = primary2;
+        UI.registeredWindows = new Map([['primary', 'primary']]);
+        primary2.addEventListener('screenregistered', UI.screenRegistered);
+
+        const sec1 = makeSecondaryRFB(1920, 1080);
+        window.location.search = '?windowId=win-1';
+        sec1.reattachSecondaryDisplay({ screenID: 'old-1', x: 1920, y: 0 }, null);
+        const sec2 = makeSecondaryRFB(1920, 1200);
+        window.location.search = '?windowId=win-2';
+        sec2.reattachSecondaryDisplay({ screenID: 'old-2', x: 0, y: 1200 }, null);
+        window.location.search = '';
+
+        // Open Displays panel and click Refresh — must NOT scramble (0,1200) into (0,1080)
+        UI.openDisplays();
+        UI.displaysRefresh();
+
+        expect(primary2._display.screens[0].x).to.equal(0);
+        expect(primary2._display.screens[0].y).to.equal(0);
+        expect(primary2._display.screens[1].x).to.equal(1920);
+        expect(primary2._display.screens[1].y).to.equal(0);
+        expect(primary2._display.screens[2].x).to.equal(0);
+        expect(primary2._display.screens[2].y).to.equal(1200);
+        expect(UI._hasMonitorOverlap(primary2.getScreenPlan())).to.equal(false);
+    });
+
+    it('should defer firstUpdate 1-screen resize on reconnect and preserve server RandR screen IDs', function () {
+        const mmCanvas = document.getElementById('noVNC_multiMonitorWidget');
+        mmCanvas.width = 600;
+        mmCanvas.height = 400;
+
+        // Reproduce exact live setup: VNC-0 (0x3b) 2512x1408 at (2508, 0), VNC-1 (0x249) 2508x1404 at (0, 0)
+        UI.savedMonitorLayout = new Map([
+            ['primary', { x: 2508, y: 0 }],
+            ['win-left', { x: 0, y: 0 }],
+        ]);
+        UI.registeredWindows = new Map([['primary', 'primary']]);
+        UI.displayWindows = new Map([['primary', 'primary'], ['win-left', { closed: false }]]);
+
+        const touchInput = document.createElement('textarea');
+        touchInput.id = 'noVNC_keyboardinput';
+        const host = document.createElement('div');
+        Object.defineProperty(host, 'offsetWidth', { value: 2512, configurable: true });
+        Object.defineProperty(host, 'offsetHeight', { value: 1408, configurable: true });
+        host.getBoundingClientRect = () => ({ left: 0, top: 0, width: 2512, height: 1408 });
+        container.appendChild(host);
+
+        const primary = new RFB(host, touchInput, 'wss://host:8444/websockify', {
+            expectedSecondaryScreens: 1,
+        }, undefined, true);
+        rfbs.push(primary);
+        UI.rfb = primary;
+        primary.addEventListener('screenregistered', UI.screenRegistered);
+
+        clock.tick();
+        primary._sock._websocket._open();
+        primary._fbWidth = 5020;
+        primary._fbHeight = 1408;
+        primary._fbDepth = 24;
+        primary._resizeSession = true;
+        primary._updateConnectionState('connected');
+
+        const setDesktopSizeSpy = sinon.spy(RFB.messages, 'setDesktopSize');
+        try {
+            // Build ExtendedDesktopSize FBU from Xvnc with 2 existing screens:
+            // Screen 0: id=0x0000003b, x=2508, y=0, w=2512, h=1408
+            // Screen 1: id=0x00000249, x=0,    y=0, w=2508, h=1404
+            const extMsg = [
+                0x00, 0x00, 0x00, 0x01,             // FBU, 1 rect
+                0x00, 0x00, 0x00, 0x00,             // reason=0, status=0
+                (5020 >> 8) & 0xff, 5020 & 0xff,    // fbWidth=5020
+                (1408 >> 8) & 0xff, 1408 & 0xff,    // fbHeight=1408
+                0xff, 0xff, 0xfe, 0xcc,             // ExtendedDesktopSize (-308)
+                0x02, 0x00, 0x00, 0x00,             // 2 screens + padding
+                // Screen 0: id=0x3b, x=2508, y=0, w=2512, h=1408, flags=0
+                0x00, 0x00, 0x00, 0x3b,
+                (2508 >> 8) & 0xff, 2508 & 0xff,
+                0x00, 0x00,
+                (2512 >> 8) & 0xff, 2512 & 0xff,
+                (1408 >> 8) & 0xff, 1408 & 0xff,
+                0x00, 0x00, 0x00, 0x00,
+                // Screen 1: id=0x249, x=0, y=0, w=2508, h=1404, flags=0
+                0x00, 0x00, 0x02, 0x49,
+                0x00, 0x00,
+                0x00, 0x00,
+                (2508 >> 8) & 0xff, 2508 & 0xff,
+                (1404 >> 8) & 0xff, 1404 & 0xff,
+                0x00, 0x00, 0x00, 0x00,
+            ];
+
+            // Server sends initial ExtendedDesktopSize BEFORE secondary has reattached
+            primary._sock._websocket._receiveData(new Uint8Array(extMsg));
+
+            // MUST NOT send a 1-screen SetDesktopSize (which would unplug VNC-1 and evacuate windows!)
+            expect(setDesktopSizeSpy.calledOnce).to.equal(false);
+
+            // 30ms later, secondary reattaches with exact matching size 2508x1404
+            clock.tick(30);
+            const sec = makeSecondaryRFB(2508, 1404);
+            window.location.search = '?windowId=win-left';
+            sec.reattachSecondaryDisplay({ screenID: 'old-left', x: 0, y: 0 }, null);
+            window.location.search = '';
+
+            // Advance past 500ms resize debounce: layout matches server 100%, so SetDesktopSize is skipped!
+            clock.tick(600);
+            expect(setDesktopSizeSpy.calledOnce).to.equal(false);
+            expect(primary._display.screens[0].serverWidth).to.equal(2512);
+            expect(primary._display.screens[0].x).to.equal(2508);
+            expect(primary._display.screens[1].x).to.equal(0);
+
+            // Now resize secondary slightly (2508x1404 -> 2508x1400): SetDesktopSize MUST preserve IDs 0x3b & 0x249!
+            Object.defineProperty(sec._target, 'offsetHeight', { value: 1400, configurable: true });
+            sec._target.getBoundingClientRect = () => ({ left: 0, top: 0, width: 2508, height: 1400 });
+            sec._requestRemoteResize();
+            clock.tick(600);
+
+            expect(setDesktopSizeSpy.calledOnce).to.equal(true);
+            const sentSize = setDesktopSizeSpy.firstCall.args[1];
+            expect(sentSize.screens.length).to.equal(2);
+            expect(sentSize.screens[0].serverScreenId).to.equal(0x3b);
+            expect(sentSize.screens[1].serverScreenId).to.equal(0x249);
+        } finally {
+            setDesktopSizeSpy.restore();
+        }
+    });
+
+    it('should place new secondary windows onto free monitor space or unmaximized free sub-rectangles', async function () {
+        const origScreenLeft = window.screenLeft;
+        const origScreenTop = window.screenTop;
+        const origOuterWidth = window.outerWidth;
+        const origOuterHeight = window.outerHeight;
+        const origScreen = window.screen;
+        const origGetScreenDetails = window.getScreenDetails;
+        const origOpen = window.open;
+        const origAutoEl = document.getElementById('noVNC_auto_placement');
+
+        try {
+            let autoInput = origAutoEl;
+            if (!autoInput) {
+                autoInput = document.createElement('input');
+                autoInput.id = 'noVNC_auto_placement';
+                autoInput.type = 'checkbox';
+                autoInput.checked = true;
+                document.body.appendChild(autoInput);
+            } else {
+                autoInput.checked = true;
+            }
+            if (!document.getElementById('noVNC_displays')) {
+                const disp = document.createElement('div');
+                disp.id = 'noVNC_displays';
+                document.body.appendChild(disp);
+            }
+
+            UI.displayWindows = new Map([['primary', 'primary']]);
+            UI.screenDetails = null;
+            UI._screenDetailsPromise = null;
+            UI._windowManagementPermissionState = null;
+
+            const leftMonitor = { left: 0, top: 0, width: 2560, height: 1440, availLeft: 0, availTop: 0, availWidth: 2560, availHeight: 1400 };
+            const rightMonitor = { left: 2560, top: 0, width: 2560, height: 1440, availLeft: 2560, availTop: 0, availWidth: 2560, availHeight: 1400 };
+            const details = { screens: [leftMonitor, rightMonitor], currentScreen: rightMonitor };
+
+            // 1. Primary maximized on Right monitor with Windows 8px DWM border overhang onto Left monitor
+            window.screenLeft = 2552;
+            window.screenTop = -8;
+            window.outerWidth = 2576;
+            window.outerHeight = 1416;
+            window.screen = { ...rightMonitor, isExtended: true };
+            window.getScreenDetails = () => Promise.resolve(details);
+
+            // Opening Displays pre-fetches UI.screenDetails so addSecondaryMonitor runs synchronously
+            UI.openDisplays();
+            await UI._screenDetailsPromise;
+            expect(UI.screenDetails).to.equal(details);
+
+            const openCalls = [];
+            window.open = (url, target, features) => {
+                const fakeWin = { closed: false, screenLeft: 0, screenTop: 0, outerWidth: 2560, outerHeight: 1400 };
+                openCalls.push({ url, target, features, fakeWin });
+                return fakeWin;
+            };
+
+            await UI.addSecondaryMonitor();
+            expect(openCalls.length).to.equal(1);
+            expect(openCalls[0].features).to.equal('popup=yes,left=0,top=0,width=2560,height=1400');
+            expect(openCalls[0].url).to.include('targetLeft=0&targetTop=0&targetWidth=2560&targetHeight=1400');
+
+            // 2. Close the popup and open again: must STILL choose the free Left monitor (no off-by-one wrap bug!)
+            openCalls[0].fakeWin.closed = true;
+            await UI.addSecondaryMonitor();
+            expect(openCalls.length).to.equal(2);
+            expect(openCalls[1].features).to.equal('popup=yes,left=0,top=0,width=2560,height=1400');
+
+            // 3. Suppose Left monitor has a half-width window (left half 0..1280): next window should take free right half (1280..2560)!
+            openCalls[1].fakeWin.outerWidth = 1280;
+            const halfBounds = UI._selectSecondaryWindowBounds(details);
+            expect(halfBounds).to.deep.equal({ left: 1280, top: 0, width: 1280, height: 1400 });
+
+            // 4. Single-monitor / no-getScreenDetails fallback when Primary is maximized: opens unmaximized 75% window, NOT maximized!
+            UI.displayWindows = new Map([['primary', 'primary']]);
+            window.screenLeft = 0;
+            window.screenTop = 0;
+            window.outerWidth = 2560;
+            window.outerHeight = 1400;
+            window.screen = { availLeft: 0, availTop: 0, availWidth: 2560, availHeight: 1400, isExtended: false };
+            const singleFallback = UI._selectSecondaryWindowBounds(null);
+            expect(singleFallback.width).to.equal(1920);
+            expect(singleFallback.height).to.equal(1050);
+            expect(singleFallback.left).to.equal(320);
+            expect(singleFallback.top).to.equal(175);
+        } finally {
+            window.screenLeft = origScreenLeft;
+            window.screenTop = origScreenTop;
+            window.outerWidth = origOuterWidth;
+            window.outerHeight = origOuterHeight;
+            window.screen = origScreen;
+            window.getScreenDetails = origGetScreenDetails;
+            window.open = origOpen;
+            if (!origAutoEl) {
+                document.getElementById('noVNC_auto_placement')?.remove();
+            }
+            UI.screenDetails = null;
+            UI._screenDetailsPromise = null;
+            UI._windowManagementPermissionState = null;
+            UI.displayWindows = new Map([['primary', 'primary']]);
+        }
+    });
+
+    it('should arrange newly registered secondary displays on the matching left/right/top side of primary', function () {
+        const mmCanvas = document.getElementById('noVNC_multiMonitorWidget');
+        mmCanvas.width = 700;
+        mmCanvas.height = 230;
+
+        const origScreenLeft = window.screenLeft;
+        const origScreenTop = window.screenTop;
+        const origOuterWidth = window.outerWidth;
+        const origOuterHeight = window.outerHeight;
+
+        try {
+            UI.savedMonitorLayout.clear();
+            UI.registeredWindows = new Map([['primary', 'primary']]);
+            UI.displayWindows = new Map([['primary', 'primary']]);
+
+            const primary = makePrimaryRFB(2512, 1408);
+            primary._updateConnectionState('connected');
+            UI.rfb = primary;
+            primary.addEventListener('screenregistered', UI.screenRegistered);
+
+            // Primary window is on the RIGHT physical monitor (2560, 0), secondary opens on LEFT physical monitor (0, 0)
+            window.screenLeft = 2560;
+            window.screenTop = 0;
+            window.outerWidth = 2560;
+            window.outerHeight = 1400;
+
+            const secLeft = makeSecondaryRFB(2508, 1404);
+            window.location.search = '?windowId=win-phys-left';
+            const leftScreen = secLeft.attachSecondaryDisplay({ left: 0, top: 0, width: 2560, height: 1400 });
+            window.location.search = '';
+
+            // Secondary (left) should be placed at x=0 and Primary (right) shifted to x=2508!
+            expect(primary._display.screens[1].screenID).to.equal(leftScreen.screenID);
+            expect(primary._display.screens[1].x).to.equal(0);
+            expect(primary._display.screens[1].y).to.equal(0);
+            expect(primary._display.screens[0].x).to.equal(2508);
+            expect(primary._display.screens[0].y).to.equal(0);
+
+            // Also verify vertical arrangement when Primary is on BOTTOM monitor (0, 1440) and Secondary opens on TOP monitor (0, 0)
+            UI.savedMonitorLayout.clear();
+            UI.registeredWindows = new Map([['primary', 'primary']]);
+            const primary2 = makePrimaryRFB(1920, 1080);
+            primary2._updateConnectionState('connected');
+            UI.rfb = primary2;
+            primary2.addEventListener('screenregistered', UI.screenRegistered);
+
+            window.screenLeft = 0;
+            window.screenTop = 1440;
+            window.outerWidth = 1920;
+            window.outerHeight = 1080;
+
+            const secTop = makeSecondaryRFB(1920, 1080);
+            window.location.search = '?windowId=win-phys-top';
+            const topScreen = secTop.attachSecondaryDisplay({ left: 0, top: 0, width: 1920, height: 1080 });
+            window.location.search = '';
+
+            expect(primary2._display.screens[1].screenID).to.equal(topScreen.screenID);
+            expect(primary2._display.screens[1].x).to.equal(0);
+            expect(primary2._display.screens[1].y).to.equal(0);
+            expect(primary2._display.screens[0].x).to.equal(0);
+            expect(primary2._display.screens[0].y).to.equal(1080);
+        } finally {
+            window.screenLeft = origScreenLeft;
+            window.screenTop = origScreenTop;
+            window.outerWidth = origOuterWidth;
+            window.outerHeight = origOuterHeight;
+            UI.rfb = null;
+            UI.savedMonitorLayout.clear();
+        }
+    });
+
+    it('should re-assert multi-monitor layout and keep primary/secondary RandR IDs unswapped if an X11 daemon disables VNC-0', function () {
+        const primary = makePrimaryRFB(2512, 1408);
+        primary.resizeSession = true;
+        primary._updateConnectionState('connected');
+        primary._fbWidth = 5020;
+        primary._fbHeight = 1408;
+
+        const sec = makeSecondaryRFB(2508, 1404);
+        sec.attachSecondaryDisplay(null);
+        primary.applyScreenPlan({
+            serverWidth: 5020,
+            serverHeight: 1408,
+            screens: [
+                { screenID: primary._display.screenID, serverWidth: 2512, serverHeight: 1408, x: 2508, y: 0 },
+                { screenID: primary._display.screens[1].screenID, serverWidth: 2508, serverHeight: 1404, x: 0, y: 0 },
+            ]
+        });
+
+        // 1. Server initially reports 2 screens: VNC-0 (0x3b) at 2508,0 and VNC-1 (0x249) at 0,0
+        const initialExt = [
+            0x00, 0x00, 0x00, 0x01,
+            0x00, 0x01, 0x00, 0x00,
+            (5020 >> 8) & 0xff, 5020 & 0xff,
+            (1408 >> 8) & 0xff, 1408 & 0xff,
+            0xff, 0xff, 0xfe, 0xcc,
+            0x02, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x3b, (2508 >> 8) & 0xff, 2508 & 0xff, 0x00, 0x00, (2512 >> 8) & 0xff, 2512 & 0xff, (1408 >> 8) & 0xff, 1408 & 0xff, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x02, 0x49, 0x00, 0x00, 0x00, 0x00, (2508 >> 8) & 0xff, 2508 & 0xff, (1404 >> 8) & 0xff, 1404 & 0xff, 0x00, 0x00, 0x00, 0x00,
+        ];
+        primary._sock._websocket._receiveData(new Uint8Array(initialExt));
+
+        const setDesktopSizeSpy = sinon.spy(RFB.messages, 'setDesktopSize');
+        try {
+
+            // 2. XFCE xfsettingsd inside X11 spontaneously disables VNC-0 (reason=0, 1 screen left: VNC-1 0x249 at 0,0)
+            const collapsedExt = [
+                0x00, 0x00, 0x00, 0x01,
+                0x00, 0x00, 0x00, 0x00, // reason = 0 (server resized on its own)
+                (2508 >> 8) & 0xff, 2508 & 0xff,
+                (1404 >> 8) & 0xff, 1404 & 0xff,
+                0xff, 0xff, 0xfe, 0xcc,
+                0x01, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x02, 0x49, 0x00, 0x00, 0x00, 0x00, (2508 >> 8) & 0xff, 2508 & 0xff, (1404 >> 8) & 0xff, 1404 & 0xff, 0x00, 0x00, 0x00, 0x00,
+            ];
+            primary._sock._websocket._receiveData(new Uint8Array(collapsedExt));
+
+            // 3. Advance 600ms: client must automatically re-assert 2 screens AND keep VNC-0 (0x3b) on screen 0 and VNC-1 (0x249) on screen 1!
+            clock.tick(600);
+            expect(setDesktopSizeSpy.calledOnce).to.equal(true);
+            const reasserted = setDesktopSizeSpy.firstCall.args[1];
+            expect(reasserted.screens.length).to.equal(2);
+            expect(reasserted.screens[0].serverScreenId).to.equal(0x3b);
+            expect(reasserted.screens[1].serverScreenId).to.equal(0x249);
+        } finally {
+            setDesktopSizeSpy.restore();
+        }
+    });
+
+    it('should require positional screen index match in _serverLayoutMatches and handle WebRTC layer/offer lifecycle', function () {
+        const primary = makePrimaryRFB(1920, 1080);
+        primary.resizeSession = true;
+        primary._expectedSecondaryScreens = 2;
+        primary._updateConnectionState('connected');
+
+        const setDesktopSizeSpy = sinon.spy(RFB.messages, 'setDesktopSize');
+        try {
+            // Server has 3 screens in order: [0x3b @ (1280,0) 1920x1080, 0x249 @ (0,0) 1280x720, 0x24a @ (3200,180) 1600x900]
+            const ext3 = [
+                0x00, 0x00, 0x00, 0x01,
+                0x00, 0x00, 0x00, 0x00,
+                (4800 >> 8) & 0xff, 4800 & 0xff,
+                (1080 >> 8) & 0xff, 1080 & 0xff,
+                0xff, 0xff, 0xfe, 0xcc,
+                0x03, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x3b, (1280 >> 8) & 0xff, 1280 & 0xff, 0x00, 0x00, (1920 >> 8) & 0xff, 1920 & 0xff, (1080 >> 8) & 0xff, 1080 & 0xff, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x02, 0x49, 0x00, 0x00, 0x00, 0x00, (1280 >> 8) & 0xff, 1280 & 0xff, (720 >> 8) & 0xff, 720 & 0xff, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x02, 0x4a, (3200 >> 8) & 0xff, 3200 & 0xff, (180 >> 8) & 0xff, 180 & 0xff, (1600 >> 8) & 0xff, 1600 & 0xff, (900 >> 8) & 0xff, 900 & 0xff, 0x00, 0x00, 0x00, 0x00,
+            ];
+            primary._sock._websocket._receiveData(new Uint8Array(ext3));
+            expect(setDesktopSizeSpy.calledOnce).to.equal(false);
+
+            // Reattach in REVERSED order: win-right (1600x900 @ 3200,180) first, then win-left (1280x720 @ 0,0)
+            const secRight = makeSecondaryRFB(1600, 900);
+            secRight.reattachSecondaryDisplay({ screenID: 'old-r', x: 3200, y: 180 }, null);
+            const secLeft = makeSecondaryRFB(1280, 720);
+            secLeft.reattachSecondaryDisplay({ screenID: 'old-l', x: 0, y: 0 }, null);
+            primary.applyScreenPlan({
+                serverWidth: 4800,
+                serverHeight: 1080,
+                screens: [
+                    { screenID: primary._display.screenID, serverWidth: 1920, serverHeight: 1080, x: 1280, y: 0 },
+                    { screenID: primary._display.screens[1].screenID, serverWidth: 1600, serverHeight: 900, x: 3200, y: 180 },
+                    { screenID: primary._display.screens[2].screenID, serverWidth: 1280, serverHeight: 720, x: 0, y: 0 },
+                ]
+            });
+
+            // Because screen indices 1 & 2 are swapped vs server rects, SetDesktopSize MUST be sent with [0x3b, 0x24a, 0x249]!
+            clock.tick(600);
+            expect(setDesktopSizeSpy.calledOnce).to.equal(true);
+            const sent = setDesktopSizeSpy.firstCall.args[1];
+            expect(sent.screens.map(s => s.serverScreenId)).to.deep.equal([0x3b, 0x24a, 0x249]);
+
+            // Verify WebRTC _teardownAllWebRTCScreens removes _webrtcLayer so ResizeObserver is recreated on re-enable
+            const host = document.createElement('div');
+            const layer1 = primary._webrtc._ensureWebRTCLayer(host);
+            expect(primary._webrtc._webrtcLayer).to.equal(layer1);
+            expect(primary._webrtc._webrtcLayerObserver).to.not.be.null;
+            primary._webrtc._teardownAllWebRTCScreens();
+            expect(primary._webrtc._webrtcLayer).to.be.null;
+            expect(primary._webrtc._webrtcLayerObserver).to.be.null;
+            const layer2 = primary._webrtc._ensureWebRTCLayer(host);
+            expect(layer2).to.not.equal(layer1);
+            expect(primary._webrtc._webrtcLayerObserver).to.not.be.null;
+            primary._webrtc._teardownAllWebRTCScreens();
+        } finally {
+            setDesktopSizeSpy.restore();
+        }
+    });
+
+    it('should close gaps on live resize and middle unregister, preserve L-shape on 3rd monitor add, and avoid stale serverReportedWidth overlap', function () {
+        const mmCanvas = document.getElementById('noVNC_multiMonitorWidget');
+        mmCanvas.width = 700;
+        mmCanvas.height = 230;
+
+        UI.savedMonitorLayout.clear();
+        window.sessionStorage.clear();
+        UI.registeredWindows = new Map([['primary', 'primary']]);
+        UI.displayWindows = new Map([['primary', 'primary'], ['win-2', { closed: false }], ['win-3', { closed: false }]]);
+
+        // 1. Live window shrink must close the gap and update savedMonitorLayout; live grow must also update savedMonitorLayout
+        const primary = makePrimaryRFB(2560, 1400);
+        primary.resizeSession = true;
+        primary._updateConnectionState('connected');
+        UI.rfb = primary;
+        primary.addEventListener('screenregistered', UI.screenRegistered);
+        primary.addEventListener('reattachwindowcomplete', UI._pruneSavedMonitorLayout);
+
+        const sec2 = makeSecondaryRFB(2560, 1400);
+        window.location.search = '?windowId=win-2';
+        sec2.attachSecondaryDisplay(null);
+        window.location.search = '';
+        expect(primary._display.screens[1].x).to.equal(2560);
+        expect(UI.savedMonitorLayout.get('win-2')).to.deep.equal({ x: 2560, y: 0 });
+
+        // Unmaximize Primary to 1400x900 -> live _windowResize must close gap so Secondary moves to x=1400!
+        primary._target.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1400, height: 900 });
+        primary._windowResize();
+        expect(primary._display.screens[1].x).to.equal(1400);
+        expect(UI.savedMonitorLayout.get('win-2')).to.deep.equal({ x: 1400, y: 0 });
+
+        // Maximize Primary back to 2560x1400 -> live _windowResize must push Secondary to x=2560 AND save it!
+        primary._target.getBoundingClientRect = () => ({ left: 0, top: 0, width: 2560, height: 1400 });
+        primary._windowResize();
+        expect(primary._display.screens[1].x).to.equal(2560);
+        expect(UI.savedMonitorLayout.get('win-2')).to.deep.equal({ x: 2560, y: 0 });
+
+        // 2. Closing middle monitor of 3 must close the gap BEFORE SetDesktopSize is sent!
+        const sec3 = makeSecondaryRFB(1920, 1080);
+        window.location.search = '?windowId=win-3';
+        sec3.attachSecondaryDisplay(null);
+        window.location.search = '';
+        expect(primary._display.screens.length).to.equal(3);
+        expect(primary._display.screens[2].x).to.equal(5120);
+
+        const setDesktopSizeSpy = sinon.spy(RFB.messages, 'setDesktopSize');
+        try {
+            // Unregister middle monitor (sec2), while its window is still open (simulating F5 reload: displayWindows must keep win-2!)
+            sec2.disconnect(true);
+            expect(UI.displayWindows.has('win-2')).to.equal(true);
+            expect(primary._display.screens.length).to.equal(2);
+            expect(primary._display.screens[1].x).to.equal(2560);
+            expect(setDesktopSizeSpy.calledOnce).to.equal(true);
+            expect(setDesktopSizeSpy.firstCall.args[1].serverWidth).to.equal(2560 + 1920);
+
+            // 3. Adding a 3rd monitor to a custom L-shaped 2-monitor layout preserves the L-shape!
+            UI.initMonitors({
+                serverWidth: 2560,
+                serverHeight: 2480,
+                screens: [
+                    { screenID: primary._display.screenID, serverWidth: 2560, serverHeight: 1400, x: 0, y: 1080 },
+                    { screenID: primary._display.screens[1].screenID, serverWidth: 1920, serverHeight: 1080, x: 0, y: 0 },
+                ]
+            });
+            UI.setScreenPlan();
+            const secNew = makeSecondaryRFB(1600, 900);
+            window.location.search = '?windowId=win-2';
+            secNew.attachSecondaryDisplay(null);
+            window.location.search = '';
+            // Primary stays at (0, 1080), top secondary stays at (0, 0), new 3rd monitor joins cleanly at (2560, 0)!
+            expect(primary._display.screens[0].y).to.equal(1080);
+            expect(primary._display.screens[1].y).to.equal(0);
+            expect(primary._display.screens[2].x).to.equal(2560);
+
+            // 4. Primary resized while disconnected (1600 -> 2560) must NOT send overlapping SetDesktopSize on reconnect
+            setDesktopSizeSpy.restore();
+        } catch (err) {
+            setDesktopSizeSpy.restore();
+            throw err;
+        }
+
+        UI.savedMonitorLayout = new Map([['primary', { x: 0, y: 0 }], ['win-r', { x: 1600, y: 0 }]]);
+        UI.registeredWindows = new Map([['primary', 'primary']]);
+        const priResized = makePrimaryRFB(2560, 1400);
+        priResized.resizeSession = true;
+        priResized._supportsSetDesktopSize = false;
+        priResized._expectedSecondaryScreens = 1;
+        priResized._updateConnectionState('connected');
+        UI.rfb = priResized;
+        priResized.addEventListener('screenregistered', UI.screenRegistered);
+        priResized.addEventListener('reattachwindowcomplete', UI._pruneSavedMonitorLayout);
+
+        const extOld = [
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+            (3520 >> 8) & 0xff, 3520 & 0xff, (1080 >> 8) & 0xff, 1080 & 0xff,
+            0xff, 0xff, 0xfe, 0xcc, 0x02, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x3b, 0x00, 0x00, 0x00, 0x00, (1600 >> 8) & 0xff, 1600 & 0xff, (900 >> 8) & 0xff, 900 & 0xff, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x02, 0x49, (1600 >> 8) & 0xff, 1600 & 0xff, 0x00, 0x00, (1920 >> 8) & 0xff, 1920 & 0xff, (1080 >> 8) & 0xff, 1080 & 0xff, 0x00, 0x00, 0x00, 0x00,
+        ];
+        priResized._sock._websocket._receiveData(new Uint8Array(extOld));
+        // Primary's canvas must NOT expand to full 3520px fbWidth while awaiting secondary reattach!
+        expect(priResized._canvas.width).to.equal(1600);
+        const secR = makeSecondaryRFB(1920, 1080);
+        window.location.search = '?windowId=win-r';
+        secR.reattachSecondaryDisplay({ screenID: 'old-r', x: 1600, y: 0 }, null);
+        window.location.search = '';
+        // Because Primary grew to 2560x1400, getScreenPlan ignores stale 1600x900 and pushes win-r to x=2560!
+        expect(priResized._display.screens[1].x).to.equal(2560);
+
+        // 5. If expected secondary never reattaches (Primary F5 + closed secondary), 1500ms timeout prunes savedMonitorLayout
+        UI.savedMonitorLayout = new Map([['primary', { x: 0, y: 0 }], ['win-gone', { x: 1920, y: 0 }]]);
+        UI._persistSavedMonitorLayout();
+        UI.registeredWindows = new Map([['primary', 'primary']]);
+        const priF5 = makePrimaryRFB(1920, 1080);
+        priF5.resizeSession = true;
+        priF5._supportsSetDesktopSize = false;
+        priF5._expectedSecondaryScreens = 1;
+        priF5._updateConnectionState('connected');
+        UI.rfb = priF5;
+        priF5.addEventListener('reattachwindowcomplete', UI._pruneSavedMonitorLayout);
+        priF5._sock._websocket._receiveData(new Uint8Array(extOld));
+        expect(UI.savedMonitorLayout.size).to.equal(2);
+        clock.tick(1600);
+        expect(UI.savedMonitorLayout.size).to.equal(0);
+        expect(window.sessionStorage.getItem(UI.SAVED_MONITOR_LAYOUT_KEY)).to.be.null;
+    });
+
+    it('should support Wayland (0,0) relative positioning, windowTargetBounds, and taller top-monitor vertical stacking', function () {
+        const mmCanvas = document.getElementById('noVNC_multiMonitorWidget');
+        mmCanvas.width = 700;
+        mmCanvas.height = 230;
+
+        const origScreenLeft = window.screenLeft;
+        const origScreenTop = window.screenTop;
+        const origOuterWidth = window.outerWidth;
+        const origOuterHeight = window.outerHeight;
+        const origScreen = window.screen;
+
+        try {
+            // 1. Wayland: Primary reports screenLeft=0, screenTop=0 while currentScreen is Right monitor (2560, 0)
+            const leftMon = { left: 0, top: 0, width: 2560, height: 1440, availLeft: 0, availTop: 0, availWidth: 2560, availHeight: 1400 };
+            const rightMon = { left: 2560, top: 0, width: 2560, height: 1440, availLeft: 2560, availTop: 0, availWidth: 2560, availHeight: 1400 };
+            UI.screenDetails = { screens: [leftMon, rightMon], currentScreen: rightMon };
+            window.screenLeft = 0;
+            window.screenTop = 0;
+            window.outerWidth = 2560;
+            window.outerHeight = 1400;
+            window.screen = rightMon;
+
+            UI.savedMonitorLayout.clear();
+            UI.registeredWindows = new Map([['primary', 'primary']]);
+            const primary = makePrimaryRFB(2560, 1400);
+            primary._updateConnectionState('connected');
+            UI.rfb = primary;
+            primary.addEventListener('screenregistered', UI.screenRegistered);
+
+            const secLeft = makeSecondaryRFB(2560, 1400);
+            window.location.search = '?windowId=win-wl-left';
+            secLeft.attachSecondaryDisplay({ left: 0, top: 0, width: 2560, height: 1400 });
+            window.location.search = '';
+            expect(primary._display.screens[1].x).to.equal(0);
+            expect(primary._display.screens[0].x).to.equal(2560);
+
+            // 2. Taller secondary (1920x1200) opening on 1080p physical monitor ABOVE Primary (0, 1080) must stack vertically at y=0 / y=1200!
+            UI.screenDetails = null;
+            UI.savedMonitorLayout.clear();
+            UI.registeredWindows = new Map([['primary', 'primary']]);
+            window.screenLeft = 0;
+            window.screenTop = 1080;
+            window.outerWidth = 1920;
+            window.outerHeight = 1080;
+            window.screen = { left: 0, top: 1080, width: 1920, height: 1080, availLeft: 0, availTop: 1080, availWidth: 1920, availHeight: 1080 };
+
+            const priBottom = makePrimaryRFB(1920, 1080);
+            priBottom._updateConnectionState('connected');
+            UI.rfb = priBottom;
+            priBottom.addEventListener('screenregistered', UI.screenRegistered);
+
+            const secTallTop = makeSecondaryRFB(1920, 1200);
+            window.location.search = '?windowId=win-tall-top';
+            secTallTop.attachSecondaryDisplay({ left: 0, top: 0, width: 1920, height: 1080 });
+            window.location.search = '';
+            expect(priBottom._display.screens[1].x).to.equal(0);
+            expect(priBottom._display.screens[1].y).to.equal(0);
+            expect(priBottom._display.screens[0].x).to.equal(0);
+            expect(priBottom._display.screens[0].y).to.equal(1200);
+        } finally {
+            window.screenLeft = origScreenLeft;
+            window.screenTop = origScreenTop;
+            window.outerWidth = origOuterWidth;
+            window.outerHeight = origOuterHeight;
+            window.screen = origScreen;
+            UI.screenDetails = null;
+            UI.rfb = null;
+            UI.savedMonitorLayout.clear();
+        }
+    });
+
+    it('should translate Wayland curL/curT against window.screen before moveTo and report targetLeft=0 on ScreenUI connect', function () {
+        const origScreenLeft = window.screenLeft;
+        const origScreenTop = window.screenTop;
+        const origOuterWidth = window.outerWidth;
+        const origOuterHeight = window.outerHeight;
+        const origScreen = window.screen;
+        const origMoveTo = window.moveTo;
+        const origResizeTo = window.resizeTo;
+        const origGetScreenDetails = window.getScreenDetails;
+        const origHistory = window.history;
+        const moveToCalls = [];
+        const resizeToCalls = [];
+        const replaceStateCalls = [];
+
+        try {
+            window.localStorage.removeItem('autoPlacement');
+            window.screenLeft = 0;
+            window.screenTop = 0;
+            window.outerWidth = 2560;
+            window.outerHeight = 1400;
+            window.screen = {
+                left: 2560, top: 0, width: 2560, height: 1440,
+                availLeft: 2560, availTop: 0, availWidth: 2560, availHeight: 1400,
+                isExtended: true
+            };
+            window.getScreenDetails = () => Promise.resolve({ screens: [] });
+            window.moveTo = (x, y) => moveToCalls.push([x, y]);
+            window.resizeTo = (w, h) => resizeToCalls.push([w, h]);
+            window.history = { replaceState: (...args) => replaceStateCalls.push(args) };
+
+            const primary = makePrimaryRFB(2560, 1400);
+            const receivedRegisters = [];
+            const obs = new BroadcastChannel(primary.connectionID);
+            obs.addEventListener('message', (ev) => {
+                if (ev.data && ev.data.eventType === 'register') {
+                    receivedRegisters.push(ev.data);
+                }
+            });
+
+            window.location.search = '?windowId=win-wl0&targetLeft=0&targetTop=0&targetWidth=2560&targetHeight=1400';
+            ScreenUI.connect();
+
+            expect(moveToCalls).to.deep.equal([[0, 0]]);
+            expect(resizeToCalls).to.deep.equal([[2560, 1400]]);
+            expect(replaceStateCalls.length).to.equal(1);
+            expect(receivedRegisters.length).to.equal(1);
+            expect(receivedRegisters[0].details).to.deep.equal({
+                left: 0,
+                top: 0,
+                width: 2560,
+                height: 1400
+            });
+            obs.close();
+        } finally {
+            window.location.search = '';
+            window.screenLeft = origScreenLeft;
+            window.screenTop = origScreenTop;
+            window.outerWidth = origOuterWidth;
+            window.outerHeight = origOuterHeight;
+            window.screen = origScreen;
+            window.moveTo = origMoveTo;
+            window.resizeTo = origResizeTo;
+            window.getScreenDetails = origGetScreenDetails;
+            window.history = origHistory;
+        }
+    });
+
+    it('should update primary viewport and scaling when resizeSession is false across initial connect, add, unregister, re-add, and reattach timeout', function () {
+        // 1. resizeSession = false, scaleViewport = true (e.g. resize='scale') on initial 1-window connect to 2-screen 3840x1080 server
+        const primaryScale = makePrimaryRFB(1920, 1080);
+        primaryScale._supportsSetDesktopSize = false;
+        primaryScale._resizeSession = false;
+        primaryScale._scaleViewport = true;
+
+        let scaleCalls1 = 0;
+        const origUpdateScale1 = primaryScale._updateScale.bind(primaryScale);
+        primaryScale._updateScale = () => { scaleCalls1 += 1; return origUpdateScale1(); };
+        const origSetDesktopSize = RFB.messages.setDesktopSize;
+        let sentSetDesktopCount = 0;
+        RFB.messages.setDesktopSize = (...args) => { sentSetDesktopCount += 1; return origSetDesktopSize(...args); };
+        try {
+            const extServerTwoScreens = [
+                0x00, 0x00, 0x00, 0x01,
+                0x00, 0x00, 0x00, 0x00,
+                0x0f, 0x00, (1080 >> 8) & 0xff, 1080 & 0xff,
+                0xff, 0xff, 0xfe, 0xcc,
+                0x02, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x3b, 0x00, 0x00, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x02, 0x49, 0x07, 0x80, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00
+            ];
+            primaryScale._sock._websocket._receiveData(new Uint8Array(extServerTwoScreens));
+            expect(primaryScale._display.screens.length).to.equal(1);
+            expect(primaryScale._display.screens[0].serverWidth).to.equal(3840);
+            expect(primaryScale._display.scale).to.equal(0.5);
+            expect(sentSetDesktopCount).to.equal(0);
+
+            // Attach 1st secondary -> Primary shrinks to 1920, Secondary lands at x=1920 (inside 3840 fb!), scale=1.0
+            const sec1 = makeSecondaryRFB(1920, 1080);
+            sec1.attachSecondaryDisplay(null);
+            expect(primaryScale._display.screens.length).to.equal(2);
+            expect(primaryScale._display.screens[0].serverWidth).to.equal(1920);
+            expect(primaryScale._display.screens[1].x).to.equal(1920);
+            expect(primaryScale._display.scale).to.equal(1);
+            expect(sentSetDesktopCount).to.equal(0);
+
+            // Unregister secondary -> Primary restores 3840, scale=0.5, still NO SetDesktopSize
+            const scaleCallsBeforeUnreg = scaleCalls1;
+            sec1.disconnect(true);
+            expect(sentSetDesktopCount).to.equal(0);
+            expect(primaryScale._display.screens.length).to.equal(1);
+            expect(primaryScale._display.screens[0].serverWidth).to.equal(3840);
+            expect(primaryScale._display.scale).to.equal(0.5);
+            expect(scaleCalls1 > scaleCallsBeforeUnreg).to.equal(true);
+
+            // Attach 2nd secondary -> Primary must shrink BACK to 1920 and Secondary must land at x=1920 (not 3840!), scale=1.0
+            const sec2 = makeSecondaryRFB(1920, 1080);
+            sec2.attachSecondaryDisplay(null);
+            expect(primaryScale._display.screens.length).to.equal(2);
+            expect(primaryScale._display.screens[0].serverWidth).to.equal(1920);
+            expect(primaryScale._display.screens[1].x).to.equal(1920);
+            expect(primaryScale._display.scale).to.equal(1);
+            expect(sentSetDesktopCount).to.equal(0);
+        } finally {
+            RFB.messages.setDesktopSize = origSetDesktopSize;
+        }
+
+        // 2. reattachwindowcomplete timeout with 1 screen must also restore full fb and invoke _updateScale (scale=0.5)
+        const host = document.createElement('div');
+        Object.defineProperty(host, 'offsetWidth', { value: 1920, configurable: true });
+        Object.defineProperty(host, 'offsetHeight', { value: 1080, configurable: true });
+        host.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1920, height: 1080 });
+        container.appendChild(host);
+        const touchInput = document.createElement('textarea');
+        const primaryTimeout = new RFB(host, touchInput, 'wss://host:8444/websockify', { expectedSecondaryScreens: 1 }, undefined, true);
+        rfbs.push(primaryTimeout);
+        clock.tick();
+        primaryTimeout._sock._websocket._open();
+        primaryTimeout._fbWidth = 3840;
+        primaryTimeout._fbHeight = 1080;
+        primaryTimeout._fbDepth = 24;
+        primaryTimeout._supportsSetDesktopSize = false;
+        primaryTimeout._resizeSession = false;
+        primaryTimeout._scaleViewport = true;
+        primaryTimeout._updateConnectionState('connected');
+        primaryTimeout._serverScreenRects = [
+            { id: 0x3b, flags: 0, x: 0, y: 0, width: 1920, height: 1080 },
+            { id: 0x249, flags: 0, x: 1920, y: 0, width: 1920, height: 1080 }
+        ];
+        primaryTimeout._display.resize(3840, 1080);
+        expect(primaryTimeout._display.screens[0].serverWidth).to.equal(1920);
+
+        let scaleCalls2 = 0;
+        const origUpdateScale2 = primaryTimeout._updateScale.bind(primaryTimeout);
+        primaryTimeout._updateScale = () => { scaleCalls2 += 1; return origUpdateScale2(); };
+        const extInitial = [
+            0x00, 0x00, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x00,
+            0x0f, 0x00, (1080 >> 8) & 0xff, 1080 & 0xff,
+            0xff, 0xff, 0xfe, 0xcc,
+            0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x3b, 0x00, 0x00, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00
+        ];
+        primaryTimeout._sock._websocket._receiveData(new Uint8Array(extInitial));
+        // Wait past 1500ms reattach window without any secondary connecting
+        clock.tick(1600);
+        expect(primaryTimeout._expectedSecondaryScreens).to.equal(0);
+        expect(primaryTimeout._display.screens[0].serverWidth).to.equal(3840);
+        expect(primaryTimeout._display.scale).to.equal(0.5);
+        expect(scaleCalls2 > 0).to.equal(true);
+    });
+
+    it('should persist server screen IDs across reconnects even with single-screen or swapped ExtendedDesktopSize and reset on server restart', function () {
+        window.sessionStorage.clear();
+        UI.savedServerScreens = { primaryServerScreenId: null, knownServerScreenIds: [] };
+
+        // 1. First session discovers [0x3b, 0x249] via serverscreenschanged and persists to sessionStorage
+        const rfb1 = makePrimaryRFB(1920, 1080);
+        rfb1.addEventListener('serverscreenschanged', UI._onServerScreensChanged);
+        const extTwoScreens = [
+            0x00, 0x00, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x00,
+            0x0f, 0x00, (1080 >> 8) & 0xff, 1080 & 0xff,
+            0xff, 0xff, 0xfe, 0xcc,
+            0x02, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x3b, 0x00, 0x00, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x02, 0x49, 0x07, 0x80, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00
+        ];
+        rfb1._sock._websocket._receiveData(new Uint8Array(extTwoScreens));
+        expect(UI.savedServerScreens.primaryServerScreenId).to.equal(0x3b);
+        expect(UI.savedServerScreens.knownServerScreenIds).to.deep.equal([0x3b, 0x249]);
+
+        // Clear in-memory state to simulate page reload while sessionStorage remains
+        rfb1.disconnect();
+        UI.savedServerScreens = { primaryServerScreenId: null, knownServerScreenIds: [] };
+        UI._loadSavedServerScreens();
+        expect(UI.savedServerScreens.primaryServerScreenId).to.equal(0x3b);
+        expect(UI.savedServerScreens.knownServerScreenIds).to.deep.equal([0x3b, 0x249]);
+
+        // 2. Reconnect seeded with saved IDs: server initially reports ONLY [0x249]
+        const host2 = document.createElement('div');
+        Object.defineProperty(host2, 'offsetWidth', { value: 1920, configurable: true });
+        Object.defineProperty(host2, 'offsetHeight', { value: 1080, configurable: true });
+        host2.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1920, height: 1080 });
+        container.appendChild(host2);
+        const touch2 = document.createElement('textarea');
+        const rfb2 = new RFB(host2, touch2, 'wss://host:8444/websockify', {
+            primaryServerScreenId: UI.savedServerScreens.primaryServerScreenId,
+            knownServerScreenIds: UI.savedServerScreens.knownServerScreenIds
+        }, undefined, true);
+        rfbs.push(rfb2);
+        clock.tick();
+        rfb2._sock._websocket._open();
+        rfb2._fbWidth = 1920;
+        rfb2._fbHeight = 1080;
+        rfb2._fbDepth = 24;
+        rfb2._supportsSetDesktopSize = false;
+        rfb2._resizeSession = true;
+        rfb2._updateConnectionState('connected');
+        rfb2.addEventListener('serverscreenschanged', UI._onServerScreensChanged);
+
+        const extOnlySecondaryId = [
+            0x00, 0x00, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x00,
+            0x07, 0x80, (1080 >> 8) & 0xff, 1080 & 0xff,
+            0xff, 0xff, 0xfe, 0xcc,
+            0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x02, 0x49, 0x00, 0x00, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00
+        ];
+        rfb2._sock._websocket._receiveData(new Uint8Array(extOnlySecondaryId));
+        // Must preserve primary=0x3b and keep knownServerScreenIds containing 0x3b and 0x249!
+        expect(rfb2._primaryServerScreenId).to.equal(0x3b);
+        expect(rfb2._knownServerScreenIds).to.deep.equal([0x3b, 0x249]);
+
+        const plan = {
+            serverWidth: 3840,
+            serverHeight: 1080,
+            screens: [
+                { x: 0, y: 0, serverWidth: 1920, serverHeight: 1080 },
+                { x: 1920, y: 0, serverWidth: 1920, serverHeight: 1080 }
+            ]
+        };
+        rfb2._assignServerScreenIds(plan);
+        expect(plan.screens[0].serverScreenId).to.equal(0x3b);
+        expect(plan.screens[1].serverScreenId).to.equal(0x249);
+
+        // 3. Reconnect after server restart (reports completely new ID [0x999]) -> must reset stale seeded IDs!
+        const host3 = document.createElement('div');
+        Object.defineProperty(host3, 'offsetWidth', { value: 1920, configurable: true });
+        Object.defineProperty(host3, 'offsetHeight', { value: 1080, configurable: true });
+        host3.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1920, height: 1080 });
+        container.appendChild(host3);
+        const touch3 = document.createElement('textarea');
+        const rfb3 = new RFB(host3, touch3, 'wss://host:8444/websockify', {
+            primaryServerScreenId: UI.savedServerScreens.primaryServerScreenId,
+            knownServerScreenIds: UI.savedServerScreens.knownServerScreenIds
+        }, undefined, true);
+        rfbs.push(rfb3);
+        clock.tick();
+        rfb3._sock._websocket._open();
+        rfb3._fbWidth = 1920;
+        rfb3._fbHeight = 1080;
+        rfb3._fbDepth = 24;
+        rfb3._supportsSetDesktopSize = false;
+        rfb3._resizeSession = true;
+        rfb3._updateConnectionState('connected');
+
+        const extRestartedServer = [
+            0x00, 0x00, 0x00, 0x01,
+            0x00, 0x00, 0x00, 0x00,
+            0x07, 0x80, (1080 >> 8) & 0xff, 1080 & 0xff,
+            0xff, 0xff, 0xfe, 0xcc,
+            0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x09, 0x99, 0x00, 0x00, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00
+        ];
+        rfb3._sock._websocket._receiveData(new Uint8Array(extRestartedServer));
+        expect(rfb3._primaryServerScreenId).to.equal(0x999);
+        expect(rfb3._knownServerScreenIds).to.deep.equal([0x999]);
+    });
+
+    it('should connect both displays on Monitor 1 Connect across open/reopened 1->2 and 2->1 transitions', function () {
+        const origOpen = window.open;
+        const origIsExtended = window.screen ? window.screen.isExtended : undefined;
+        const mockElemProto = Object.getPrototypeOf(document.documentElement);
+        const origClosest = mockElemProto.closest;
+        if (!mockElemProto.closest) {
+            mockElemProto.closest = function () { return null; };
+        }
+        const stylePatchedIds = [
+            'noVNC_connection_stats',
+            'noVNC_fps_chart',
+            'noVNC_rtt_chart',
+            'noVNC_jitter_chart',
+            'noVNC_bandwidth_chart',
+        ];
+        for (const id of stylePatchedIds) {
+            const el = document.getElementById(id);
+            if (!el.style.setProperty) {
+                el.style.setProperty = function (k, v) { this[k] = v; };
+            }
+        }
+        const perfStatsEl = document.getElementById('noVNC_setting_enable_perf_stats');
+        perfStatsEl.type = 'checkbox';
+        delete perfStatsEl.options;
+        const sent = [];
+
+        function stubRfbSocket(rfb) {
+            const ws = rfb._sock._websocket;
+            const origWsSend = ws.send.bind(ws);
+            ws.send = (arr) => {
+                sent.push(Array.from(arr));
+                return origWsSend(arr);
+            };
+            rfb._sendEncodings = () => {};
+            rfb._requestFullRefresh = () => {};
+            rfb._updateContinuousUpdates = () => {};
+        }
+
+        function buildServerExtDesktop(screens, reason = 0, status = 0) {
+            const totalW = screens.reduce((m, s) => Math.max(m, s.x + s.width), 0);
+            const totalH = screens.reduce((m, s) => Math.max(m, s.y + s.height), 0);
+            const bytes = [
+                0x00, 0x00, 0x00, 0x01,
+                (reason >> 8) & 0xff, reason & 0xff,
+                (status >> 8) & 0xff, status & 0xff,
+                (totalW >> 8) & 0xff, totalW & 0xff,
+                (totalH >> 8) & 0xff, totalH & 0xff,
+                0xff, 0xff, 0xfe, 0xcc,
+                screens.length & 0xff, 0x00, 0x00, 0x00,
+            ];
+            for (const s of screens) {
+                bytes.push(
+                    (s.id >>> 24) & 0xff, (s.id >>> 16) & 0xff, (s.id >>> 8) & 0xff, s.id & 0xff,
+                    (s.x >> 8) & 0xff, s.x & 0xff,
+                    (s.y >> 8) & 0xff, s.y & 0xff,
+                    (s.width >> 8) & 0xff, s.width & 0xff,
+                    (s.height >> 8) & 0xff, s.height & 0xff,
+                    0x00, 0x00, 0x00, 0x00
+                );
+            }
+            return new Uint8Array(bytes);
+        }
+
+        function decodeLastSetDesktopSize() {
+            const frames = sent.filter(f => f[0] === 251);
+            expect(frames.length).to.not.equal(0);
+            const buf = frames[frames.length - 1];
+            const fbW = (buf[2] << 8) | buf[3];
+            const fbH = (buf[4] << 8) | buf[5];
+            const count = buf[6];
+            const screens = [];
+            for (let i = 0; i < count; i++) {
+                const o = 8 + i * 16;
+                screens.push({
+                    id: ((buf[o] << 24) | (buf[o + 1] << 16) | (buf[o + 2] << 8) | buf[o + 3]) >>> 0,
+                    x: (buf[o + 4] << 8) | buf[o + 5],
+                    y: (buf[o + 6] << 8) | buf[o + 7],
+                    width: (buf[o + 8] << 8) | buf[o + 9],
+                    height: (buf[o + 10] << 8) | buf[o + 11],
+                });
+            }
+            return { fbW, fbH, screens };
+        }
+
+        try {
+            window.screen.isExtended = true;
+            for (const [key, val] of [
+                ['host', '127.0.0.1'],
+                ['port', '8444'],
+                ['path', 'websockify'],
+                ['encrypt', true],
+                ['resize', 'remote'],
+                ['reconnect', false],
+            ]) {
+                const el = document.getElementById('noVNC_setting_' + key);
+                if (typeof val === 'boolean') {
+                    el.type = 'checkbox';
+                    delete el.options;
+                } else if (key === 'resize') {
+                    el.options = [{ value: 'off' }, { value: 'scale' }, { value: 'remote' }];
+                } else {
+                    delete el.options;
+                }
+                UI.forceSetting(key, val, false);
+            }
+
+            // Verify applySettings fix: scaleViewport stays true in scale mode (resizeSession = false)
+            const hostSec = document.createElement('div');
+            const sec = new RFB(hostSec, document.createElement('textarea'), '', {}, null, false);
+            rfbs.push(sec);
+            sec.attachSecondaryDisplay(null);
+            sec._handleControlMessage({
+                data: { eventType: 'applySettings', args: [false, true, true, false, 2, null, null] }
+            });
+            expect(sec.scaleViewport).to.equal(true);
+            expect(sec.resizeSession).to.equal(false);
+            sec.disconnect(true);
+
+            // 1. Both windows still open after Primary tab reload (empty sessionStorage, cleared displayWindows)
+            //    Pre-seed localStorage desired 2-display state + active ScreenUI on Monitor 2 (800x600 mock windows)
+            window.localStorage.setItem(UI.SAVED_DESIRED_SECONDARIES_KEY, JSON.stringify({
+                count: 1,
+                windows: [{ windowId: 'open-sec-1', targetBounds: { left: 1920, top: 0, width: 1920, height: 1080 } }],
+                layout: { primary: { x: 800, y: 0 }, 'open-sec-1': { x: 0, y: 0 } },
+                updatedAt: Date.now()
+            }));
+            window.location.search = '?windowId=open-sec-1';
+            ScreenUI.start();
+
+            let openCalls = [];
+            window.open = (url, target, features) => {
+                openCalls.push({ url, target, features });
+                return { closed: false, screen: { left: 1920, top: 0, width: 1920, height: 1080 } };
+            };
+
+            // Simulate ScreenUI already having replied to probe_secondaries when UI loads
+            UI._initDiscoveryChannel();
+            UI._probeOpenSecondaries();
+            expect(UI._probedSecondaries.has('open-sec-1')).to.equal(true);
+
+            // Connect via Monitor 1 Connect click: must NOT open a duplicate window, must wait & reattach existing ScreenUI!
+            // Restore Primary URL cleanly just for UI._getConnectionID while ScreenUI keeps ?windowId=open-sec-1 during reattach
+            UI.connect({ type: 'click' });
+            const p1 = UI.rfb;
+            rfbs.push(p1);
+            expect(openCalls.length).to.equal(0);
+            expect(p1._expectedSecondaryScreens).to.equal(1);
+
+            clock.tick();
+            stubRfbSocket(p1);
+            p1._sock._websocket._open();
+            p1._fbWidth = 1920;
+            p1._fbHeight = 1080;
+            p1._fbDepth = 24;
+            p1._resizeSession = true;
+            p1._clipViewport = true;
+            p1._updateConnectionState('connected');
+            window.location.search = '';
+
+            // First server update arrives while server is currently in 1-display mode (1 -> 2 transition)
+            p1._sock._websocket._receiveData(buildServerExtDesktop([
+                { id: 0x3b, x: 0, y: 0, width: 1920, height: 1080 }
+            ], 0, 0));
+
+            // ScreenUI should have auto-reattached to UI.rfb!
+            expect(ScreenUI.rfb).to.not.be.null;
+            expect(p1._display.screens.length).to.equal(2);
+            rfbs.push(ScreenUI.rfb);
+
+            clock.tick(600);
+            const planAfterReattach = decodeLastSetDesktopSize();
+            expect(planAfterReattach.screens.length).to.equal(2);
+            // Shifted primary layout restored from localStorage (primary at x=800, sec at x=0)
+            expect(planAfterReattach.screens[0].x).to.equal(800);
+            expect(planAfterReattach.screens[1].x).to.equal(0);
+
+            // Simulate other-client (reason=2) dropping screen count to 1 -> must re-assert 2 screens!
+            sent.length = 0;
+            p1._sock._websocket._receiveData(buildServerExtDesktop([
+                { id: 0x3b, x: 0, y: 0, width: 1920, height: 1080 }
+            ], 2, 0));
+            clock.tick(600);
+            expect(decodeLastSetDesktopSize().screens.length).to.equal(2);
+
+            // Explicit 2 -> 1 while connected (ScreenUI unregisters): drops server to 1 screen and clears desired secondaries
+            sent.length = 0;
+            ScreenUI.disconnect(true);
+            expect(p1._display.screens.length).to.equal(1);
+            expect(decodeLastSetDesktopSize().screens.length).to.equal(1);
+            expect(UI._loadDesiredSecondaries().count).to.equal(0);
+
+            // Restore desired 2-display state as if user kept 2 displays before disconnecting for Work
+            window.localStorage.setItem(UI.SAVED_DESIRED_SECONDARIES_KEY, JSON.stringify({
+                count: 1,
+                windows: [{ windowId: 'open-sec-1', targetBounds: { left: 1920, top: 0, width: 1920, height: 1080 } }],
+                layout: { primary: { x: 800, y: 0 }, 'open-sec-1': { x: 0, y: 0 } },
+                updatedAt: Date.now()
+            }));
+
+            // Disconnect Monitor 1 cleanly
+            UI.disconnect();
+
+            // Simulate Secondary window closed before moving to 1-monitor Work laptop
+            if (ScreenUI.controlChannel) {
+                ScreenUI.controlChannel.close();
+                ScreenUI.controlChannel = null;
+            }
+            ScreenUI.autoReattach = false;
+            ScreenUI._cachedWindowId = null;
+
+            // 2. Work (2 -> 1 transition): single physical monitor (isExtended = false), no open secondary
+            UI._probedSecondaries.clear();
+            UI.displayWindows = new Map([['primary', 'primary']]);
+            window.screen.isExtended = false;
+            openCalls = [];
+            sent.length = 0;
+            UI.connect({ type: 'click' });
+            const pWork = UI.rfb;
+            rfbs.push(pWork);
+            expect(openCalls.length).to.equal(0);
+            expect(pWork._expectedSecondaryScreens).to.equal(0);
+            // Home's localStorage desired preference stays intact even after temporary 1-display Work session
+            expect(UI._loadDesiredSecondaries().count).to.equal(1);
+
+            clock.tick();
+            stubRfbSocket(pWork);
+            pWork._sock._websocket._open();
+            pWork._fbWidth = 3840;
+            pWork._fbHeight = 1080;
+            pWork._fbDepth = 24;
+            pWork._resizeSession = true;
+            pWork._clipViewport = true;
+            pWork._updateConnectionState('connected');
+            pWork._sock._websocket._receiveData(buildServerExtDesktop([
+                { id: 0x3b, x: 0, y: 0, width: 1920, height: 1080 },
+                { id: 0x249, x: 1920, y: 0, width: 1920, height: 1080 }
+            ], 0, 0));
+            expect(decodeLastSetDesktopSize().screens.length).to.equal(1);
+            UI.disconnect();
+
+            // 3. Return Home (1 -> 2): ScreenUI was closed (browser restart), isExtended = true -> Connect opens Monitor 2 automatically!
+            window.screen.isExtended = true;
+            openCalls = [];
+            UI.displayWindows = new Map([['primary', 'primary']]);
+            UI._probedSecondaries.clear();
+            UI.savedMonitorLayout.clear();
+            UI.connect({ type: 'click' });
+            const pHome = UI.rfb;
+            rfbs.push(pHome);
+            expect(openCalls.length).to.equal(1);
+            expect(openCalls[0].url).to.include('autoConnect=1');
+            expect(pHome._expectedSecondaryScreens).to.equal(1);
+            const restoredIds = Array.from(UI.displayWindows.keys()).filter(id => id !== 'primary');
+            expect(restoredIds.length).to.equal(1);
+            const restoredWinId = restoredIds[0];
+
+            clock.tick();
+            stubRfbSocket(pHome);
+            pHome._sock._websocket._open();
+
+            // 4. Explicit 2 -> 1 while disconnected: Monitor 2 closes -> clears desired secondaries so next Connect stays 1 display
+            const connId = pHome.connectionID;
+            UI.disconnect();
+            expect(UI.rfb).to.equal(undefined);
+            const closingCh = new BroadcastChannel(connId);
+            closingCh.postMessage({ eventType: 'secondaryclosed', windowId: restoredWinId });
+            closingCh.close();
+            expect(UI._loadDesiredSecondaries().count).to.equal(0);
+            openCalls = [];
+            UI.displayWindows = new Map([['primary', 'primary']]);
+            UI._probedSecondaries.clear();
+            UI.connect({ type: 'click' });
+            rfbs.push(UI.rfb);
+            expect(UI.rfb).to.not.equal(pHome);
+            expect(openCalls.length).to.equal(0);
+            expect(UI.rfb._expectedSecondaryScreens).to.equal(0);
+            clock.tick();
+            stubRfbSocket(UI.rfb);
+            UI.rfb._sock._websocket._open();
+            UI.disconnect();
+        } finally {
+            window.open = origOpen;
+            if (origClosest === undefined) {
+                delete mockElemProto.closest;
+            } else {
+                mockElemProto.closest = origClosest;
+            }
+            if (window.screen) {
+                window.screen.isExtended = origIsExtended;
+            }
+            window.location.search = '';
+        }
+    });
+});

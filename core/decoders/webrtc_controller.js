@@ -142,6 +142,26 @@ export default class WebRTCController {
             if (slot.live)    { try { slot.live.stop(); }    catch (e) {} }
         }
         this._webrtcScreens.clear();
+        if (this._webrtcLayerObserver) {
+            this._webrtcLayerObserver.disconnect();
+            this._webrtcLayerObserver = null;
+        }
+        if (this._webrtcLayer) {
+            try { this._webrtcLayer.remove(); } catch (e) {}
+            this._webrtcLayer = null;
+        }
+    }
+
+    requestOffersForSecondaryScreens() {
+        if (!this._rfb._isPrimaryDisplay || !this._useUdp || !this._webrtcSessionActive) return;
+        const n = this._rfb._display && this._rfb._display.screens ? this._rfb._display.screens.length : 0;
+        for (let idx = 1; idx < n; idx++) {
+            try {
+                this._sendWebRTCFrame(WebRTCSignalKind.RequestOffer, idx, '');
+            } catch (e) {
+                Log.Warn('WebRTC offer request failed for screen ' + idx + ': ' + e);
+            }
+        }
     }
 
     _teardownStaleSecondaryWebRTC(keepScreenId) {

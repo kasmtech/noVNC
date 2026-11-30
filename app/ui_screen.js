@@ -16,7 +16,103 @@ const UI = {
         return this.multiMonitorSupport;
     },
     controlChannel: null,
+    _controlChannelCtor: null,
+    _cachedWindowId: null,
+    autoReattach: false,
+    lastPrimaryScreenID: null,
+    _terminatingFromPrimary: false,
     draggingTab: false,
+
+    _getConnectionID() {
+        try {
+            const href = (typeof window !== 'undefined' && window.location && window.location.href) ? window.location.href : '';
+            const base = href.split('?')[0];
+            const match = base.match(/^(.+)(\/)/);
+            return match ? match[0] : base;
+        } catch (e) {
+            return '';
+        }
+    },
+
+    _getWindowId() {
+        try {
+            if (typeof window !== 'undefined' && window.location && window.location.search) {
+                const id = new URLSearchParams(window.location.search).get('windowId');
+                if (id) {
+                    UI._cachedWindowId = id;
+                    return id;
+                }
+            }
+        } catch (e) {}
+        return UI._cachedWindowId || null;
+    },
+
+    _readWindowBounds() {
+        if (typeof window === 'undefined' || window.localStorage.getItem('autoPlacement') !== null) {
+            return null;
+        }
+        let rawLeft = typeof window.screenLeft === 'number' ? window.screenLeft : window.screenX;
+        let rawTop = typeof window.screenTop === 'number' ? window.screenTop : window.screenY;
+        const rawWidth = window.outerWidth || window.innerWidth || 0;
+        const rawHeight = window.outerHeight || window.innerHeight || 0;
+        if (window.screen && Number.isFinite(rawLeft) && Number.isFinite(rawTop) && rawWidth > 0 && rawHeight > 0) {
+            const scrLeft = window.screen.left ?? window.screen.availLeft ?? 0;
+            const scrTop = window.screen.top ?? window.screen.availTop ?? 0;
+            const scrRight = scrLeft + (window.screen.width || window.screen.availWidth || 0);
+            const scrBottom = scrTop + (window.screen.height || window.screen.availHeight || 0);
+            if (scrRight > scrLeft && scrBottom > scrTop &&
+                (rawLeft + rawWidth <= scrLeft || rawLeft >= scrRight ||
+                 rawTop + rawHeight <= scrTop || rawTop >= scrBottom)) {
+                rawLeft = (window.screen.availLeft ?? scrLeft) + rawLeft;
+                rawTop = (window.screen.availTop ?? scrTop) + rawTop;
+            }
+        }
+        return { left: rawLeft, top: rawTop, width: rawWidth, height: rawHeight };
+    },
+
+    _initControlChannel() {
+        if (typeof BroadcastChannel === 'undefined') {
+            return;
+        }
+        const connectionID = UI._getConnectionID();
+        if (!connectionID) {
+            return;
+        }
+        if (UI.controlChannel &&
+            UI.controlChannel.name === connectionID &&
+            !UI.controlChannel._closed &&
+            UI._controlChannelCtor === BroadcastChannel) {
+            return;
+        }
+        if (UI.controlChannel) {
+            try {
+                UI.controlChannel.removeEventListener('message', UI.handleControlMessage);
+                UI.controlChannel.close();
+            } catch (e) {}
+        }
+        UI._controlChannelCtor = BroadcastChannel;
+        UI.controlChannel = new BroadcastChannel(connectionID);
+        UI.controlChannel.addEventListener('message', UI.handleControlMessage);
+    },
+
+    _postSecondaryAlive() {
+        UI._initControlChannel();
+        if (!UI.controlChannel) {
+            return;
+        }
+        const windowId = UI._getWindowId();
+        if (!windowId) {
+            return;
+        }
+        try {
+            UI.controlChannel.postMessage({
+                eventType: 'secondary_alive',
+                windowId,
+                screenID: UI.screenID || (UI.screen && UI.screen.screenID) || null,
+                targetBounds: UI._readWindowBounds(),
+            });
+        } catch (e) {}
+    },
     //Initial Loading of the UI
     prime() {
         this.start();
@@ -24,16 +120,42 @@ const UI = {
 
     //Render default UI
     start() {
+        UI._cachedWindowId = null;
+        UI._getWindowId();
+        try {
+            if (window.sessionStorage && window.sessionStorage.getItem('kasmvnc_secondary_authed') === '1') {
+                UI.autoReattach = true;
+            }
+        } catch (e) {}
+        UI._terminatingFromPrimary = false;
         window.addEventListener("beforeunload", (e) => {
             // Clean up secondary display connection before window closes
-            const urlParams = new URLSearchParams(window.location.search);
-            const windowId = urlParams.get('windowId');
+            const windowId = UI._getWindowId();
 
-            if (UI.rfb && windowId) {
-                // This is a secondary display - unregister it without disconnecting main session
-                UI.rfb._unregisterSecondaryDisplay();
+            if (!UI._terminatingFromPrimary) {
+                if (UI.rfb && windowId) {
+                    // This is a secondary display - unregister it without disconnecting main session
+                    UI.rfb._unregisterSecondaryDisplay();
+                }
+                if (UI.controlChannel && windowId) {
+                    try {
+                        UI.controlChannel.postMessage({
+                            eventType: 'secondaryclosed',
+                            windowId,
+                            screenID: UI.screenID || (UI.screen && UI.screen.screenID) || null,
+                        });
+                    } catch (err) {}
+                }
+            }
+            if (UI.controlChannel) {
+                UI.controlChannel.removeEventListener('message', UI.handleControlMessage);
+                UI.controlChannel.close();
+                UI.controlChannel = null;
+                UI._controlChannelCtor = null;
             }
         });
+
+        UI._initControlChannel();
 
         // Settings with immediate effects
         UI.initSetting('logging', 'warn');
@@ -140,13 +262,107 @@ const UI = {
         return val;
     },
 
-    connect() {
+    connect(reattach = false) {
+        const isReattach = (reattach === true) || !!(UI.screen && UI.screen.screenID);
+        UI.autoReattach = true;
+        try {
+            if (window.sessionStorage) {
+                window.sessionStorage.setItem('kasmvnc_secondary_authed', '1');
+            }
+        } catch (e) {}
+
+        let parsedTarget = null;
+        if (!isReattach && window.location && window.location.search) {
+            try {
+                const params = new URLSearchParams(window.location.search);
+                const hasAutoConnect = params.has('autoConnect');
+                const hasTargetCoords = params.has('targetLeft') && params.has('targetTop');
+                if (hasAutoConnect) {
+                    params.delete('autoConnect');
+                }
+                if (hasTargetCoords) {
+                    const tLeft = Number(params.get('targetLeft'));
+                    const tTop = Number(params.get('targetTop'));
+                    const tWidth = Number(params.get('targetWidth'));
+                    const tHeight = Number(params.get('targetHeight'));
+                    params.delete('targetLeft');
+                    params.delete('targetTop');
+                    params.delete('targetWidth');
+                    params.delete('targetHeight');
+                    if (Number.isFinite(tLeft) && Number.isFinite(tTop)) {
+                        parsedTarget = {
+                            left: tLeft,
+                            top: tTop,
+                            width: Number.isFinite(tWidth) && tWidth > 0 ? tWidth : 0,
+                            height: Number.isFinite(tHeight) && tHeight > 0 ? tHeight : 0,
+                            didMove: false
+                        };
+                        let curL = (typeof window.screenLeft === 'number') ? window.screenLeft : window.screenX;
+                        let curT = (typeof window.screenTop === 'number') ? window.screenTop : window.screenY;
+                        const curW = window.outerWidth || window.innerWidth || 0;
+                        const curH = window.outerHeight || window.innerHeight || 0;
+                        if (window.screen && Number.isFinite(curL) && Number.isFinite(curT) && curW > 0 && curH > 0) {
+                            const sLeft = window.screen.left ?? window.screen.availLeft ?? 0;
+                            const sTop = window.screen.top ?? window.screen.availTop ?? 0;
+                            const sRight = sLeft + (window.screen.width || window.screen.availWidth || 0);
+                            const sBottom = sTop + (window.screen.height || window.screen.availHeight || 0);
+                            if (sRight > sLeft && sBottom > sTop &&
+                                (curL + curW <= sLeft || curL >= sRight || curT + curH <= sTop || curT >= sBottom)) {
+                                curL = (window.screen.availLeft ?? sLeft) + curL;
+                                curT = (window.screen.availTop ?? sTop) + curT;
+                            }
+                        }
+                        if (!Number.isFinite(curL) || Math.abs(curL - tLeft) > 80 || Math.abs(curT - tTop) > 80) {
+                            window.moveTo(tLeft, tTop);
+                            if (parsedTarget.width > 0 && parsedTarget.height > 0) {
+                                window.resizeTo(parsedTarget.width, parsedTarget.height);
+                            }
+                            parsedTarget.didMove = true;
+                        }
+                    }
+                }
+                if ((hasAutoConnect || hasTargetCoords) &&
+                    window.history && typeof window.history.replaceState === 'function') {
+                    const qs = params.toString();
+                    const cleanUrl = window.location.pathname + (qs ? `?${qs}` : '') + (window.location.hash || '');
+                    window.history.replaceState(null, '', cleanUrl);
+                }
+            } catch (e) {
+                // Ignore cross-screen move restrictions if not granted
+            }
+        }
+
         let details = null
         const initialAutoPlacementValue = window.localStorage.getItem('autoPlacement')
         if (initialAutoPlacementValue === null) {
+            let repLeft = (typeof window.screenLeft === 'number') ? window.screenLeft : window.screenX;
+            let repTop = (typeof window.screenTop === 'number') ? window.screenTop : window.screenY;
+            let repWidth = window.outerWidth || window.innerWidth || 0;
+            let repHeight = window.outerHeight || window.innerHeight || 0;
+            if (window.screen && Number.isFinite(repLeft) && Number.isFinite(repTop) && repWidth > 0 && repHeight > 0) {
+                const sLeft = window.screen.left ?? window.screen.availLeft ?? 0;
+                const sTop = window.screen.top ?? window.screen.availTop ?? 0;
+                const sRight = sLeft + (window.screen.width || window.screen.availWidth || 0);
+                const sBottom = sTop + (window.screen.height || window.screen.availHeight || 0);
+                if (sRight > sLeft && sBottom > sTop &&
+                    (repLeft + repWidth <= sLeft || repLeft >= sRight || repTop + repHeight <= sTop || repTop >= sBottom)) {
+                    repLeft = (window.screen.availLeft ?? sLeft) + repLeft;
+                    repTop = (window.screen.availTop ?? sTop) + repTop;
+                }
+            }
+            if (parsedTarget && 'getScreenDetails' in window && window.screen && window.screen.isExtended &&
+                (!Number.isFinite(repLeft) || !Number.isFinite(repTop) || parsedTarget.didMove ||
+                 (repLeft === 0 && repTop === 0 && (parsedTarget.left !== 0 || parsedTarget.top !== 0)))) {
+                repLeft = parsedTarget.left;
+                repTop = parsedTarget.top;
+                if (parsedTarget.width > 0) repWidth = parsedTarget.width;
+                if (parsedTarget.height > 0) repHeight = parsedTarget.height;
+            }
             details = {
-                left: window.screenLeft,
-                top: window.screenTop
+                left: repLeft,
+                top: repTop,
+                width: repWidth,
+                height: repHeight
             }
         }
 
@@ -209,17 +425,17 @@ const UI = {
             UI.rfb.enableQOI = true;
         }
 
-        if (UI.supportsMultiMonitor) {
-            UI.controlChannel = new BroadcastChannel(UI.rfb.connectionID);
-            UI.controlChannel.addEventListener('message', UI.handleControlMessage)
-        }
+        UI._initControlChannel();
 
-        //attach this secondary display to the primary display
-        const screen = UI.rfb.attachSecondaryDisplay(details);
+        //attach or reattach this secondary display to the primary display
+        const screen = isReattach
+            ? UI.rfb.reattachSecondaryDisplay(UI.screen, details)
+            : UI.rfb.attachSecondaryDisplay(details);
         UI.screenID = screen.screenID
         UI.screen = screen
         document.querySelector('title').textContent = 'Display ' + UI.screenID
         window.name = UI.screenID
+        UI._postSecondaryAlive();
 
         if (supportsBinaryClipboard()) {
             // explicitly request permission to the clipboard
@@ -229,13 +445,48 @@ const UI = {
         }
     },
 
+    reattach() {
+        UI.connect(true);
+    },
+
     handleControlMessage(event) {
+        if (!event || !event.data) {
+            return;
+        }
         switch (event.data.eventType) {
             case 'identify':
                 UI.identify(event.data)
                 break;
             case 'secondarydisconnected':
                 UI.updateVisualState('disconnected');
+                break;
+            case 'terminate':
+                UI._terminatingFromPrimary = true;
+                break;
+            case 'probe_secondaries':
+                if (UI.autoReattach || UI.rfb || (UI._getWindowId() && window.localStorage.getItem('autoPlacement') === null)) {
+                    UI._postSecondaryAlive();
+                }
+                break;
+            case 'screenRegistrationConfirmed':
+                if (UI.rfb && UI.rfb._display && event.data.args &&
+                    event.data.args[0] === UI.rfb._display.screenID) {
+                    UI.lastPrimaryScreenID = event.data.screenID || null;
+                }
+                break;
+            case 'primaryconnected':
+                if (UI.autoReattach || (UI._getWindowId() && window.localStorage.getItem('autoPlacement') === null)) {
+                    if (UI.rfb) {
+                        if (!UI.lastPrimaryScreenID ||
+                            (event.data.screenID && UI.lastPrimaryScreenID !== event.data.screenID)) {
+                            UI.disconnect(false);
+                        } else {
+                            break;
+                        }
+                    }
+                    UI.lastPrimaryScreenID = event.data.screenID || null;
+                    UI.reattach();
+                }
                 break;
         }
     },
@@ -277,7 +528,7 @@ const UI = {
                 if (connect_el.classList.contains("noVNC_hidden")) {
                     connect_el.classList.remove('noVNC_hidden');
                 }
-                UI.disconnect()
+                UI.disconnect(false);
                 break;
             case 'reconnecting':
                 transitionElem.textContent = _("Reconnecting...");
@@ -366,15 +617,14 @@ const UI = {
         document.getElementById('noVNC_status').classList.remove("noVNC_open");
     },
 
-    disconnect() {
+    disconnect(notifyPrimary = true) {
         if (UI.rfb) {
-            UI.rfb.disconnect();
-            if (UI.supportsMultiMonitor) {
-                UI.controlChannel.removeEventListener('message', UI.handleControlMessage);
-                UI.rfb.removeEventListener("connect", UI.connectFinished);
-            }
+            UI.rfb.disconnect(notifyPrimary);
+            UI.rfb.removeEventListener("connect", UI.connectFinished);
             UI.rfb = null;
         }
+        UI.connected = false;
+        UI.lastPrimaryScreenID = null;
     },
 
     connectFinished(e) {
@@ -438,9 +688,14 @@ const UI = {
 }
 
 UI.prime();
-const initialAutoPlacementValue = window.localStorage.getItem('autoPlacement')
+const initialAutoPlacementValue = window.localStorage.getItem('autoPlacement');
+const initialAutoConnect = (typeof window !== 'undefined' && window.location && window.location.search)
+    ? new URLSearchParams(window.location.search).get('autoConnect') === '1'
+    : false;
 
-if ('getScreenDetails' in window && initialAutoPlacementValue === null) {
+if (initialAutoPlacementValue === null || initialAutoConnect) {
     UI.connect();
+} else if (UI.autoReattach) {
+    UI._postSecondaryAlive();
 }
 export default UI;

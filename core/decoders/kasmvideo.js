@@ -324,7 +324,7 @@ export default class KasmVideoDecoder {
 
     dispose() {
         for (let screen of this._decoders.values()) {
-            screen.decoder.close();
+            try { screen.decoder.close(); } catch (e) {}
         }
         this._decoders.clear();
 

@@ -9,13 +9,23 @@ import * as Log from "../../core/util/logging.js";
 const REQUEST_MAKE_CREDENTIAL = 0x01;
 const REQUEST_GET_ASSERTION = 0x02;
 const REQUEST_LIST_DEVICES = 0x03;
+// The workspace page gave up on request_id (empty payload). The cancelled
+// request then answers RESPONSE_ERROR as usual; the cancel itself is never
+// acknowledged, and is ignored for an id not in flight.
+const REQUEST_CANCEL = 0x04;
 const RESPONSE_ACK = 0x80;
 const RESPONSE_ERROR = 0x81;
-// Sent the moment a request arrives, before the extension is asked anything.
-// Tells the container bridge a viewer that can answer is subscribed; without
-// it the bridge reports the relay unavailable and the page falls back to the
+// Sent as soon as a request arrives, before the extension is asked anything:
+// it tells the bridge a viewer able to answer is subscribed. Without it the
+// bridge reports the relay unavailable and the page falls back to the
 // browser's own WebAuthn.
+// Re-sent (same request_id) every KEEPALIVE_MS while the extension call is
+// outstanding, which can be minutes in a PIN or touch prompt. The
+// {"keepaliveMs": KEEPALIVE_MS} payload lets the bridge treat missed
+// keepalives as this viewer having gone away instead of waiting out the full
+// deadline. Bridges that predate keepalives act on the first and ignore the rest.
 const RESPONSE_PENDING = 0x82;
+const KEEPALIVE_MS = 5000;
 
 // v2 header, shared with virtual-smartcard-bridge's fido2_bridge.py:
 // [0x11][command (1)][device_id (1)][U32 request_id (4)][U32 length (4)][payload]
@@ -30,6 +40,7 @@ const commandToString = (command) => {
         [REQUEST_MAKE_CREDENTIAL]: "REQUEST_MAKE_CREDENTIAL",
         [REQUEST_GET_ASSERTION]: "REQUEST_GET_ASSERTION",
         [REQUEST_LIST_DEVICES]: "REQUEST_LIST_DEVICES",
+        [REQUEST_CANCEL]: "REQUEST_CANCEL",
         [RESPONSE_ACK]: "RESPONSE_ACK",
         [RESPONSE_ERROR]: "RESPONSE_ERROR",
         [RESPONSE_PENDING]: "RESPONSE_PENDING",
@@ -81,24 +92,34 @@ const decodeJson = (payload) => (payload.length === 0 ? {} : JSON.parse(new Text
 
 const KASM_FIDO2_EXTENSION_ID = "cjkohjfgidilbllbjkdhpoeonjanpomo";
 
-// FIDO2 requests currently waiting on the extension. A request can sit in a
-// PIN dialog or wait for a touch on the client for minutes; when the session
-// ends nobody can answer it, so the dialog is torn down instead (see below).
-let inFlight = 0;
+// Keepalive timer of each request waiting on the extension, by request id.
+const inFlight = new Map();
 
-// Asks the extension to cancel every FIDO2 request this page has in flight.
-// The extension only cancels requests made by this same document.
+const stopKeepalives = () => {
+    for (const timer of inFlight.values()) {
+        clearInterval(timer);
+    }
+};
+
+// The extension's ctap_cancel covers every request from this document; there
+// is no per-request cancel. That is enough for REQUEST_CANCEL too: the bridge
+// sends one request at a time, so any other request still in flight here is
+// one its bridge already gave up on.
 const cancelInFlight = (reason) => {
-    if (inFlight === 0) {
+    if (inFlight.size === 0) {
         return;
     }
-    Log.Info(`fido2: cancelling ${inFlight} in-flight request(s) (${reason})`);
+    Log.Info(`fido2: cancelling ${inFlight.size} in-flight request(s) (${reason})`);
     try {
-        chrome.runtime.sendMessage(
-            KASM_FIDO2_EXTENSION_ID,
-            { deviceId: "fido2-relay", completionId: Date.now().toString() + Math.random().toString(36), type: "ctap_cancel", args: "" },
-            () => void chrome.runtime.lastError // read to silence "unchecked lastError"; older extensions reject the type
-        );
+        const message = {
+            deviceId: "fido2-relay",
+            completionId: Date.now().toString() + Math.random().toString(36),
+            type: "ctap_cancel",
+            args: "",
+        };
+        // Reading lastError silences Chrome's "unchecked lastError" warning;
+        // extensions that predate ctap_cancel reject it.
+        chrome.runtime.sendMessage(KASM_FIDO2_EXTENSION_ID, message, () => void chrome.runtime.lastError);
     } catch (err) {
         Log.Warn(`fido2: cancel failed: ${err.message}`);
     }
@@ -130,11 +151,7 @@ const callExtension = (type, params) => {
             }
         };
 
-        inFlight++;
-        chrome.runtime.sendMessage(KASM_FIDO2_EXTENSION_ID, message, (response) => {
-            inFlight--;
-            onResponse(response);
-        });
+        chrome.runtime.sendMessage(KASM_FIDO2_EXTENSION_ID, message, onResponse);
     });
 };
 
@@ -144,7 +161,11 @@ export default (rfb) => {
     // Called on every (re)connect of the same RFB, so hook each target once.
     if (!hookedRfbs.has(rfb)) {
         hookedRfbs.add(rfb);
-        rfb.addEventListener("disconnect", () => cancelInFlight("session disconnected"));
+        rfb.addEventListener("disconnect", () => {
+            // Requests stay tracked until the extension answers the cancel.
+            stopKeepalives();
+            cancelInFlight("session disconnected");
+        });
     }
     if (!pageHideHooked) {
         pageHideHooked = true;
@@ -172,9 +193,29 @@ export default (rfb) => {
             `fido2.request: device[${deviceId}] request=${requestId.toString(16)} command=${commandToString(command)}, payloadLen=${payload.length}`
         );
 
-        // Confirm receipt first: the extension call below can sit in a PIN
-        // dialog for minutes.
-        sendFido2Response(deviceId, requestId, RESPONSE_PENDING);
+        if (command === REQUEST_CANCEL) {
+            if (inFlight.has(requestId)) {
+                cancelInFlight(`request ${requestId.toString(16)} cancelled by the workspace`);
+            } else {
+                Log.Debug(`fido2: ignoring cancel for request ${requestId.toString(16)}, not in flight`);
+            }
+            return;
+        }
+        if (inFlight.has(requestId)) {
+            Log.Warn(`fido2: ignoring a repeat of request ${requestId.toString(16)}`);
+            return;
+        }
+
+        const keepalivePayload = encodeJson({ keepaliveMs: KEEPALIVE_MS });
+        sendFido2Response(deviceId, requestId, RESPONSE_PENDING, keepalivePayload);
+        inFlight.set(requestId, setInterval(
+            () => sendFido2Response(deviceId, requestId, RESPONSE_PENDING, keepalivePayload),
+            KEEPALIVE_MS
+        ));
+        const stopTracking = () => {
+            clearInterval(inFlight.get(requestId));
+            inFlight.delete(requestId);
+        };
 
         try {
             let result;
@@ -195,8 +236,10 @@ export default (rfb) => {
                     throw new Error(`unknown_command: 0x${command.toString(16)}`);
             }
 
+            stopTracking();
             sendFido2Response(deviceId, requestId, RESPONSE_ACK, encodeJson(result));
         } catch (error) {
+            stopTracking();
             Log.Error(`fido2: device[${deviceId}]: ${error.message}`);
             sendFido2Response(deviceId, requestId, RESPONSE_ERROR, new TextEncoder().encode(error.message));
         }

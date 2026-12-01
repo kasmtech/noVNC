@@ -11,7 +11,7 @@ const EVENT_DATA = 0x01;   // one complete raw SSH-agent-protocol frame (bidirec
 const EVENT_CLOSE = 0x02;  // tear down this connection (bidirectional)
 const EVENT_ERROR = 0x03;  // client's local agent is unreachable (client -> guest only)
 
-// Same version-marker convention as fido2.js/smartcard.js's v1 header:
+// Same version-marker convention as smartcard.js's v1 header:
 // [0x10][connectionId (4, BE)][event (1)][length (4, BE)][payload]
 const PROTOCOL_VERSION_V1 = 0x10;
 

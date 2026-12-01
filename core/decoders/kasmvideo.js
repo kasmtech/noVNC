@@ -165,6 +165,8 @@ export default class KasmVideoDecoder {
         const resolvedIdx = typeof display._resolveVideoScreenIndex === 'function' ?
             display._resolveVideoScreenIndex(screenId, x, y, width, height) : screenId;
         if (resolvedIdx < 0) {
+            // Keep async frame queue rect count intact without decoding onto Primary.
+            display.enqueueVideoFrameRect?.(-1, frameId, x, y, width, height);
             return true;
         }
         const targetIdx = resolvedIdx;

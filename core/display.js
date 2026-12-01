@@ -1225,25 +1225,28 @@ export default class Display {
     }
 
     // Push a placeholder rect for a secondary video frame that was already forwarded
-    // via encodedFramePort. The rect has a null frame so _pushAsyncFrame skips rendering,
-    // but it still counts toward the frame's expected rect count so the primary doesn't stall.
+    // via encodedFramePort (or discarded for a removed secondary screen). The rect has
+    // a null frame so _pushAsyncFrame skips rendering, while keeping the frame's
+    // expected rect count intact so the primary display does not stall waiting on LastRect.
     enqueueVideoFrameRect(screenId, frameId, x, y, width, height) {
-        const targetIdx = this._resolveVideoScreenIndex(screenId, x, y, width, height);
+        const targetIdx = screenId < 0 ? -1 : this._resolveVideoScreenIndex(screenId, x, y, width, height);
         const rect = {
             type: 'video_frame',
             screenId: targetIdx,
-            _screenResolved: true,
             frame: null,
             x, y, width, height,
             frame_id: frameId,
         };
         if (targetIdx >= 0 && targetIdx < this._screens.length) {
+            rect._screenResolved = true;
             this._processRectScreens(rect);
-            this._asyncRenderQPush(rect);
+        } else {
+            rect.screenLocations = [];
         }
+        this._asyncRenderQPush(rect);
     }
 
-    videoFrameRect(screenId, frame, frame_id, x, y, width, height) {
+    videoFrameRect(screenId, frame, frameId, x, y, width, height) {
         const startTime = perfLogger.start('videoFrameRender');
 
         if (frame.displayWidth === 0 || frame.displayHeight === 0 || frame.codedWidth === 0 || frame.codedHeight === 0) {
@@ -1253,21 +1256,21 @@ export default class Display {
         }
 
         const targetIdx = this._resolveVideoScreenIndex(screenId, x, y, width, height);
-        const rect = {
-            type: 'video_frame',
-            screenId: targetIdx,
-            _screenResolved: true,
-            frame,
-            x,
-            y,
-            width,
-            height,
-            frame_id
-        };
-        // TODO: REMoVE
-        // this.drawVideoFrame(frame, x, y, width, height);
+        if (targetIdx >= 0 && targetIdx < this._screens.length) {
+            const rect = {
+                type: 'video_frame',
+                screenId: targetIdx,
+                _screenResolved: true,
+                frame,
+                x,
+                y,
+                width,
+                height,
+                'frame_id': frameId
+            };
+            // TODO: REMoVE
+            // this.drawVideoFrame(frame, x, y, width, height);
 
-        if (rect.screenId >= 0 && rect.screenId < this._screens.length) {
             const routeStart = perfLogger.start('screenRouting');
             this._processRectScreens(rect);
             perfLogger.end('screenRouting', routeStart);
@@ -1277,6 +1280,7 @@ export default class Display {
             perfLogger.end('asyncQueuePush', queueStart);
         } else {
             frame.close();
+            this.enqueueVideoFrameRect(-1, frameId, x, y, width, height);
             Log.Debug(`ScreenId ${screenId} not found in display list`);
         }
 

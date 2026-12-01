@@ -3113,18 +3113,39 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             realDisplay._screens[1].x2 = 3200;
 
             // Removed secondary: _screens.length becomes 1 (resizing primary back to 2508x1404);
-            // orphaned screenId=1 P-frame at disjoint (2508, 0) returns -1 and does NOT touch Primary decoder!
+            // orphaned screenId=1 P-frame at disjoint (2508, 0) returns -1, does NOT touch Primary decoder,
+            // and pushes a null placeholder into real Display._asyncFrameQueue so LastRect completes without stalling!
             sec.disconnect(true);
             expect(realDisplay._screens.length).to.equal(1);
             expect(realDisplay._resolveVideoScreenIndex(1, 2508, 0, 1920, 1080)).to.equal(-1);
+            realDisplay._asyncRenderQPush = origAsyncPush;
+            let completeSpy = sinon.spy(realDisplay, '_asyncFrameComplete');
             kv._readData = () => [0, encodings.pseudoEncodingStreamingModeAVC, new Uint8Array([0, 0, 0, 1, 0x41])];
+            realDisplay.dummyRect(0, 0, 10, 10, 92);
             expect(kv._processVideoFrameRect(1, 1, 2508, 0, 1920, 1080, null, realDisplay, 24, 92)).to.equal(true);
+            realDisplay.flip(92, 3, true);
+            expect(completeSpy.calledOnce).to.equal(true);
             expect(decodedChunks.length).to.equal(1);
             expect(createdDecoders).to.equal(1);
             expect(imageModeCount).to.equal(0);
 
-            // Restore async push before teardown
-            realDisplay._asyncRenderQPush = origAsyncPush;
+            // Already-decoded VideoFrame finishing after removeScreen also closes cleanly & completes async queue
+            completeSpy.restore();
+            completeSpy = sinon.spy(realDisplay, '_asyncFrameComplete');
+            let orphanedClosed = false;
+            const orphanFrame = {
+                displayWidth: 1920,
+                displayHeight: 1080,
+                codedWidth: 1920,
+                codedHeight: 1080,
+                close() { orphanedClosed = true; }
+            };
+            realDisplay.dummyRect(0, 0, 10, 10, 93);
+            realDisplay.videoFrameRect(1, orphanFrame, 93, 2508, 0, 1920, 1080);
+            expect(orphanedClosed).to.equal(true);
+            realDisplay.flip(93, 3, true);
+            expect(completeSpy.calledOnce).to.equal(true);
+            completeSpy.restore();
         } finally {
             globalThis.VideoDecoder = origVideoDecoder;
             globalThis.EncodedVideoChunk = origEncodedChunk;

@@ -1686,9 +1686,9 @@ export default class RFB extends EventTargetMixin {
         this._display.dispose();
         if (this._controlChannel) {
             if (this._boundHandleControlMessage) {
-                this._controlChannel.removeEventListener('message', this._boundHandleControlMessage);
+                this._controlChannel.removeEventListener?.('message', this._boundHandleControlMessage);
             }
-            this._controlChannel.close();
+            this._controlChannel.close?.();
             this._controlChannel = null;
         }
         clearTimeout(this._connectTimer);
@@ -1842,8 +1842,31 @@ export default class RFB extends EventTargetMixin {
         if (!this._scaleViewport) {
             this._display.scale = 1.0;
         } else {
+            const vp = this._display.screens[0];
+            const awaitingSecondaryReattach = this._expectedSecondaryScreens > 0 &&
+                (this._display.screens.length - 1) < this._expectedSecondaryScreens;
+            const preserveReported = awaitingSecondaryReattach && vp &&
+                vp.serverReportedWidth > 0 && vp.serverReportedHeight > 0 &&
+                vp.serverWidth === vp.serverReportedWidth &&
+                vp.serverHeight === vp.serverReportedHeight;
             const size = this._screenSize();
-            this._display.autoscale(size.screens[0].width, size.screens[0].height, size.screens[0].scale);
+            if (preserveReported) {
+                const containerW = size.screens[0].containerWidth || size.screens[0].width || vp.serverReportedWidth;
+                const containerH = size.screens[0].containerHeight || size.screens[0].height || vp.serverReportedHeight;
+                const repW = vp.serverReportedWidth;
+                const repH = vp.serverReportedHeight;
+                vp.serverWidth = repW;
+                vp.serverHeight = repH;
+                vp.x2 = (vp.x || 0) + repW;
+                vp.y2 = (vp.y || 0) + repH;
+                const fitScale = (containerW > 0 && containerH > 0)
+                    ? Math.min(containerW / repW, containerH / repH)
+                    : size.screens[0].scale;
+                vp.scale = fitScale;
+                this._display.autoscale(containerW, containerH, fitScale);
+            } else {
+                this._display.autoscale(size.screens[0].width, size.screens[0].height, size.screens[0].scale);
+            }
         }
         this._fixScrollbars();
     }
@@ -2293,7 +2316,7 @@ export default class RFB extends EventTargetMixin {
         if (!event || !event.data || typeof event.data !== 'object') {
             return;
         }
-        if (!this._matchesSessionScope(event.data.sessionScope)) {
+        if (this._matchesSessionScope && !this._matchesSessionScope(event.data.sessionScope)) {
             return;
         }
         if (this._isPrimaryDisplay) {

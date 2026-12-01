@@ -1043,15 +1043,17 @@ export default class Display {
             try { this._localDecoder.close(); } catch (err) { /* ignore closed decoder */ }
             this._localDecoder = null;
         }
-        this._localDecoderMeta.clear();
+        this._localDecoderMeta?.clear();
 
-        for (let i = 0; i < this._screens.length; i++) {
-            try { this._screens[i].channel?.close(); } catch (err) { /* ignore channel close */ }
-            try { this._screens[i].encodedFramePort?.close(); } catch (err) { /* ignore port close */ }
-            this._screens[i].channel = null;
-            this._screens[i].encodedFramePort = null;
+        if (this._screens) {
+            for (let i = 0; i < this._screens.length; i++) {
+                try { this._screens[i].channel?.close(); } catch (err) { /* ignore channel close */ }
+                try { this._screens[i].encodedFramePort?.close(); } catch (err) { /* ignore port close */ }
+                this._screens[i].channel = null;
+                this._screens[i].encodedFramePort = null;
+            }
         }
-        this._webrtcRelayQueue.clear();
+        this._webrtcRelayQueue?.clear();
 
         if (this._renderer) {
             this._renderer.dispose();

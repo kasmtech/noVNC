@@ -382,6 +382,16 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
         expect(eventsOnSecondary2).to.include('secondarydisconnected');
         expect(primary._controlChannel).to.be.null;
         observerChannel.close();
+
+        // Guarded teardown handles partial channel/display stubs without throwing
+        secondary1._controlChannel = {};
+        secondary1._boundHandleControlMessage = () => {};
+        const displayDispose = secondary1._display.constructor.prototype.dispose;
+        secondary1._display = { dispose: displayDispose, clear() {} };
+        secondary1._disconnect();
+        expect(secondary1._controlChannel).to.be.null;
+        secondary1._matchesSessionScope = null;
+        secondary1._handleControlMessage({ data: { eventType: 'screenRegistrationConfirmed', args: ['s1', 1] } });
     });
 
     it('should not send unregister when secondary disconnects due to primary disconnect', function () {

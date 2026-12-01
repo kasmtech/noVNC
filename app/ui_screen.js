@@ -4,6 +4,14 @@ import { isTouchDevice, isSafari, hasScrollbarGutter, dragThreshold, supportsBin
     from '../core/util/browser.js';
 import { MouseButtonMapper, XVNC_BUTTONS } from "../core/mousebuttonmapper.js";
 import * as Log from '../core/util/logging.js';
+import {
+    deriveConnectionID,
+    normalizeAntiAliasing,
+    normalizeBooleanSetting,
+    normalizeIntSetting,
+    normalizeResizeMode,
+    normalizeWaylandRect,
+} from '../core/util/multi-monitor.js';
 import {showNotification} from "../core/util/notifications";
 
 const UI = {
@@ -16,7 +24,117 @@ const UI = {
         return this.multiMonitorSupport;
     },
     controlChannel: null,
+    _controlChannelCtor: null,
+    _cachedWindowId: null,
+    _cachedSessionScope: null,
+    autoReattach: false,
+    lastPrimaryScreenID: null,
+    _pendingPrimaryScreenID: null,
+    _registrationConfirmed: false,
+    _terminatingFromPrimary: false,
     draggingTab: false,
+
+    _getConnectionID() {
+        const href = (typeof window !== 'undefined' && window.location && window.location.href) ? window.location.href : '';
+        return deriveConnectionID(href);
+    },
+
+    _getSessionScope() {
+        try {
+            if (typeof window !== 'undefined' && window.location && window.location.search) {
+                const scope = new URLSearchParams(window.location.search).get('sessionScope');
+                if (scope) {
+                    UI._cachedSessionScope = scope;
+                    return scope;
+                }
+            }
+        } catch (e) { /* ignore invalid location */ }
+        return UI._cachedSessionScope || null;
+    },
+
+    _matchesSessionScope(incomingScope) {
+        const ownScope = UI._getSessionScope();
+        return !ownScope || !incomingScope || ownScope === incomingScope;
+    },
+
+    _matchesPrimaryOrUnconfirmed(incomingPrimaryId) {
+        const activePrimaryId = UI.lastPrimaryScreenID || UI._pendingPrimaryScreenID;
+        if (UI.rfb && UI._registrationConfirmed && activePrimaryId &&
+            incomingPrimaryId && activePrimaryId !== incomingPrimaryId) {
+            return false;
+        }
+        return true;
+    },
+
+    _getWindowId() {
+        try {
+            if (typeof window !== 'undefined' && window.location && window.location.search) {
+                const id = new URLSearchParams(window.location.search).get('windowId');
+                if (id) {
+                    UI._cachedWindowId = id;
+                    return id;
+                }
+            }
+        } catch (e) { /* ignore invalid location */ }
+        return UI._cachedWindowId || null;
+    },
+
+    _readWindowBounds() {
+        if (typeof window === 'undefined' || window.localStorage.getItem('autoPlacement') !== null) {
+            return null;
+        }
+        const rawLeft = typeof window.screenLeft === 'number' ? window.screenLeft : window.screenX;
+        const rawTop = typeof window.screenTop === 'number' ? window.screenTop : window.screenY;
+        const rawWidth = window.outerWidth || window.innerWidth || 0;
+        const rawHeight = window.outerHeight || window.innerHeight || 0;
+        return normalizeWaylandRect(rawLeft, rawTop, rawWidth, rawHeight, window.screen);
+    },
+
+    _initControlChannel() {
+        if (typeof BroadcastChannel === 'undefined') {
+            return;
+        }
+        const connectionID = UI._getConnectionID();
+        if (!connectionID) {
+            return;
+        }
+        if (UI.controlChannel &&
+            UI.controlChannel.name === connectionID &&
+            !UI.controlChannel._closed &&
+            UI._controlChannelCtor === BroadcastChannel) {
+            return;
+        }
+        if (UI.controlChannel) {
+            try {
+                UI.controlChannel.removeEventListener('message', UI.handleControlMessage);
+                UI.controlChannel.close();
+            } catch (e) { /* ignore closed channel */ }
+        }
+        UI._controlChannelCtor = BroadcastChannel;
+        UI.controlChannel = new BroadcastChannel(connectionID);
+        UI.controlChannel.addEventListener('message', UI.handleControlMessage);
+    },
+
+    _postSecondaryAlive() {
+        UI._initControlChannel();
+        if (!UI.controlChannel) {
+            return;
+        }
+        const windowId = UI._getWindowId();
+        if (!windowId) {
+            return;
+        }
+        try {
+            UI.controlChannel.postMessage({
+                eventType: 'secondary_alive',
+                windowId,
+                screenID: UI.screenID || (UI.screen && UI.screen.screenID) || null,
+                primaryScreenID: UI.lastPrimaryScreenID || UI._pendingPrimaryScreenID || null,
+                sessionScope: UI._getSessionScope(),
+                targetBounds: UI._readWindowBounds(),
+            });
+        } catch (e) { /* ignore closed channel */ }
+    },
     //Initial Loading of the UI
     prime() {
         this.start();
@@ -24,16 +142,59 @@ const UI = {
 
     //Render default UI
     start() {
-        window.addEventListener("beforeunload", (e) => {
-            // Clean up secondary display connection before window closes
-            const urlParams = new URLSearchParams(window.location.search);
-            const windowId = urlParams.get('windowId');
+        UI._cachedWindowId = null;
+        UI._cachedSessionScope = null;
+        UI._getWindowId();
+        UI._getSessionScope();
+        try {
+            if (window.sessionStorage && window.sessionStorage.getItem('kasmvnc_secondary_authed') === '1') {
+                UI.autoReattach = true;
+            }
+        } catch (e) { /* ignore storage unavailable */ }
+        UI._terminatingFromPrimary = false;
+        let didUnloadCleanup = false;
+        const cleanupSecondaryOnUnload = () => {
+            if (didUnloadCleanup) {
+                return;
+            }
+            didUnloadCleanup = true;
+            const windowId = UI._getWindowId();
 
-            if (UI.rfb && windowId) {
-                // This is a secondary display - unregister it without disconnecting main session
-                UI.rfb._unregisterSecondaryDisplay();
+            if (!UI._terminatingFromPrimary) {
+                if (UI.controlChannel && windowId) {
+                    try {
+                        UI.controlChannel.postMessage({
+                            eventType: 'secondaryclosed',
+                            windowId,
+                            screenID: UI.screenID || (UI.screen && UI.screen.screenID) || null,
+                            sessionScope: UI._getSessionScope(),
+                        });
+                    } catch (err) { /* ignore channel teardown */ }
+                }
+                if (UI.rfb && windowId) {
+                    // This is a secondary display - unregister it without disconnecting main session
+                    UI.rfb._unregisterSecondaryDisplay();
+                }
+            }
+            if (UI.controlChannel) {
+                UI.controlChannel.removeEventListener('message', UI.handleControlMessage);
+                UI.controlChannel.close();
+                UI.controlChannel = null;
+                UI._controlChannelCtor = null;
+            }
+        };
+        window.addEventListener("pagehide", cleanupSecondaryOnUnload);
+        window.addEventListener("unload", cleanupSecondaryOnUnload);
+        window.addEventListener("pageshow", () => {
+            didUnloadCleanup = false;
+            UI._terminatingFromPrimary = false;
+            UI._initControlChannel();
+            if (UI.autoReattach || UI.rfb) {
+                UI._postSecondaryAlive();
             }
         });
+
+        UI._initControlChannel();
 
         // Settings with immediate effects
         UI.initSetting('logging', 'warn');
@@ -126,44 +287,152 @@ const UI = {
     },
 
     getSetting(name, isBool, default_value) {
-        let val = WebUtil.readSetting(name);
-        if ((val === 'undefined' || val === null) && default_value !== 'undefined' && default_value !== null) {
+        let val = WebUtil.getConfigVar(name);
+        if (val === null) {
+            val = WebUtil.readSetting(name);
+        }
+        if ((typeof val === 'undefined' || val === 'undefined' || val === null) &&
+            typeof default_value !== 'undefined' && default_value !== 'undefined' && default_value !== null) {
             val = default_value;
         }
-        if (typeof val !== 'undefined' && val !== null && isBool) {
-            if (val.toString().toLowerCase() in {'0': 1, 'no': 1, 'false': 1}) {
-                val = false;
-            } else {
-                val = true;
-            }
+        if (isBool) {
+            return normalizeBooleanSetting(val, Boolean(default_value));
         }
         return val;
     },
 
-    connect() {
+    _getIntSetting(name, default_value, min = Number.NEGATIVE_INFINITY, max = Number.POSITIVE_INFINITY) {
+        return normalizeIntSetting(UI.getSetting(name, false, default_value), default_value, min, max);
+    },
+
+    connect(reattach = false) {
+        const explicitReattach = (reattach === true);
+        if (UI.rfb && !explicitReattach) {
+            return;
+        }
+        const isReattach = explicitReattach || !!(UI.screen && UI.screen.screenID);
+        UI.autoReattach = true;
+        UI._registrationConfirmed = false;
+        try {
+            if (window.sessionStorage) {
+                window.sessionStorage.setItem('kasmvnc_secondary_authed', '1');
+            }
+        } catch (e) { /* ignore storage unavailable */ }
+
+        let parsedTarget = null;
+        if (!isReattach && window.location && window.location.search) {
+            try {
+                const params = new URLSearchParams(window.location.search);
+                const hasAutoConnect = params.has('autoConnect');
+                const rawLeftStr = params.get('targetLeft');
+                const rawTopStr = params.get('targetTop');
+                const hasTargetCoords = rawLeftStr !== null && rawLeftStr.trim() !== '' &&
+                    rawTopStr !== null && rawTopStr.trim() !== '';
+                const hadTargetParams = hasAutoConnect ||
+                    params.has('targetLeft') || params.has('targetTop') ||
+                    params.has('targetWidth') || params.has('targetHeight');
+                if (hasAutoConnect) {
+                    params.delete('autoConnect');
+                }
+                if (params.has('targetLeft') || params.has('targetTop') ||
+                    params.has('targetWidth') || params.has('targetHeight')) {
+                    const tLeft = Number(rawLeftStr);
+                    const tTop = Number(rawTopStr);
+                    const rawWStr = params.get('targetWidth');
+                    const rawHStr = params.get('targetHeight');
+                    const tWidth = (rawWStr !== null && rawWStr.trim() !== '') ? Number(rawWStr) : NaN;
+                    const tHeight = (rawHStr !== null && rawHStr.trim() !== '') ? Number(rawHStr) : NaN;
+                    params.delete('targetLeft');
+                    params.delete('targetTop');
+                    params.delete('targetWidth');
+                    params.delete('targetHeight');
+                    if (hasTargetCoords && Number.isFinite(tLeft) && Number.isFinite(tTop)) {
+                        const clampedW = Number.isFinite(tWidth) && tWidth > 0 ? Math.min(8192, Math.max(320, Math.round(tWidth))) : 0;
+                        const clampedH = Number.isFinite(tHeight) && tHeight > 0 ? Math.min(8192, Math.max(240, Math.round(tHeight))) : 0;
+                        parsedTarget = {
+                            left: Math.round(tLeft),
+                            top: Math.round(tTop),
+                            width: clampedW,
+                            height: clampedH,
+                            didMove: false
+                        };
+                        const rawCurL = (typeof window.screenLeft === 'number') ? window.screenLeft : window.screenX;
+                        const rawCurT = (typeof window.screenTop === 'number') ? window.screenTop : window.screenY;
+                        const curW = window.outerWidth || window.innerWidth || 0;
+                        const curH = window.outerHeight || window.innerHeight || 0;
+                        const normCur = normalizeWaylandRect(rawCurL, rawCurT, curW, curH, window.screen);
+                        const curL = normCur ? normCur.left : rawCurL;
+                        const curT = normCur ? normCur.top : rawCurT;
+                        const needsMove = !Number.isFinite(curL) || !Number.isFinite(curT) ||
+                            Math.abs(curL - parsedTarget.left) > 80 || Math.abs(curT - parsedTarget.top) > 80;
+                        const needsResize = parsedTarget.width > 0 && parsedTarget.height > 0 &&
+                            (Math.abs(curW - parsedTarget.width) > 40 || Math.abs(curH - parsedTarget.height) > 40);
+                        if (needsMove) {
+                            window.moveTo(parsedTarget.left, parsedTarget.top);
+                            parsedTarget.didMove = true;
+                        }
+                        if ((needsMove || needsResize) && parsedTarget.width > 0 && parsedTarget.height > 0) {
+                            window.resizeTo(parsedTarget.width, parsedTarget.height);
+                        }
+                    }
+                }
+                if (hadTargetParams &&
+                    window.history && typeof window.history.replaceState === 'function') {
+                    const qs = params.toString();
+                    const safePathname = String(window.location.pathname || '/').replace(/^\/+/, '/');
+                    const cleanUrl = safePathname + (qs ? `?${qs}` : '') + (window.location.hash || '');
+                    window.history.replaceState(null, '', cleanUrl);
+                }
+            } catch (e) {
+                // Ignore cross-screen move restrictions if not granted
+            }
+        }
+
         let details = null
         const initialAutoPlacementValue = window.localStorage.getItem('autoPlacement')
         if (initialAutoPlacementValue === null) {
+            const rawRepL = (typeof window.screenLeft === 'number') ? window.screenLeft : window.screenX;
+            const rawRepT = (typeof window.screenTop === 'number') ? window.screenTop : window.screenY;
+            let repWidth = window.outerWidth || window.innerWidth || 0;
+            let repHeight = window.outerHeight || window.innerHeight || 0;
+            const normRep = normalizeWaylandRect(rawRepL, rawRepT, repWidth, repHeight, window.screen);
+            let repLeft = normRep ? normRep.left : rawRepL;
+            let repTop = normRep ? normRep.top : rawRepT;
+            if (parsedTarget && 'getScreenDetails' in window && window.screen && window.screen.isExtended &&
+                (!Number.isFinite(repLeft) || !Number.isFinite(repTop) || parsedTarget.didMove ||
+                 (repLeft === 0 && repTop === 0 && (parsedTarget.left !== 0 || parsedTarget.top !== 0)))) {
+                repLeft = parsedTarget.left;
+                repTop = parsedTarget.top;
+                if (parsedTarget.width > 0) repWidth = parsedTarget.width;
+                if (parsedTarget.height > 0) repHeight = parsedTarget.height;
+            }
             details = {
-                left: window.screenLeft,
-                top: window.screenTop
+                left: repLeft,
+                top: repTop,
+                width: repWidth,
+                height: repHeight
             }
         }
 
         if (!UI.rfb) {
+            const rawRenderMode = UI.getSetting('video_rendering_mode', false, 'canvas2d');
+            const renderMode = (typeof rawRenderMode === 'string' && rawRenderMode.trim() !== '')
+                ? rawRenderMode.trim()
+                : 'canvas2d';
             UI.rfb = new RFB(document.getElementById('noVNC_container'),
-                        document.getElementById('noVNC_keyboardinput'),
-                        "", //URL
-                        {
-                            shared: UI.getSetting('shared', true),
-                            repeaterID: UI.getSetting('repeaterID', false),
-                            credentials: { password: null },
-                            hiDpi: UI.getSetting('enable_hidpi', true, false),
-                            videoRenderingMode: UI.getSetting('video_rendering_mode')
-                        },
-                        null,
-                        false // Not a primary display
-                    );
+                             document.getElementById('noVNC_keyboardinput'),
+                             "", //URL
+                             {
+                                 shared: UI.getSetting('shared', true, true),
+                                 repeaterID: UI.getSetting('repeaterID', false, ''),
+                                 credentials: { password: null },
+                                 hiDpi: UI.getSetting('enable_hidpi', true, false),
+                                 videoRenderingMode: renderMode,
+                                 sessionScope: UI._getSessionScope(),
+                             },
+                             null,
+                             false // Not a primary display
+            );
         }
 
         UI.rfb.addEventListener("connect", UI.connectFinished);
@@ -171,29 +440,36 @@ const UI = {
         //TODO: add support for forced static resolution for multiple monitors
         //UI.rfb.forcedResolutionX = UI.getSetting('forced_resolution_x', false);
         //UI.rfb.forcedResolutionY = UI.getSetting('forced_resolution_y', false);
-        const resize_setting = UI.getSetting('resize', false, 'remote');
+        const resize_setting = normalizeResizeMode(UI.getSetting('resize', false, 'remote'), 'remote');
         UI.rfb.clipViewport = resize_setting !== 'off';
         UI.rfb.scaleViewport = resize_setting === 'scale';
         UI.rfb.resizeSession = resize_setting === 'remote';
-        UI.rfb.qualityLevel = parseInt(UI.getSetting('quality'));
-        UI.rfb.dynamicQualityMin = parseInt(UI.getSetting('dynamic_quality_min'));
-        UI.rfb.dynamicQualityMax = parseInt(UI.getSetting('dynamic_quality_max'));
-        UI.rfb.jpegVideoQuality = parseInt(UI.getSetting('jpeg_video_quality'));
-        UI.rfb.webpVideoQuality = parseInt(UI.getSetting('webp_video_quality'));
-        UI.rfb.videoArea = parseInt(UI.getSetting('video_area'));
-        UI.rfb.videoTime = parseInt(UI.getSetting('video_time'));
-        UI.rfb.videoOutTime = parseInt(UI.getSetting('video_out_time'));
-        UI.rfb.videoScaling = parseInt(UI.getSetting('video_scaling'));
-        UI.rfb.treatLossless = parseInt(UI.getSetting('treat_lossless'));
-        UI.rfb.maxVideoResolutionX = parseInt(UI.getSetting('max_video_resolution_x'));
-        UI.rfb.maxVideoResolutionY = parseInt(UI.getSetting('max_video_resolution_y'));
-        UI.rfb.frameRate = parseInt(UI.getSetting('framerate'));
-        UI.rfb.compressionLevel = parseInt(UI.getSetting('compression'));
-        UI.rfb.showDotCursor = UI.getSetting('show_dot', true);
-        UI.rfb.idleDisconnect = UI.getSetting('idle_disconnect');
-        UI.rfb.pointerRelative = UI.getSetting('pointer_relative');
-        UI.rfb.videoQuality = parseInt(UI.getSetting('video_quality'));
-        UI.rfb.antiAliasing = UI.getSetting('anti_aliasing');
+        UI.rfb.qualityLevel = UI._getIntSetting('quality', 6, 0, 9);
+        UI.rfb.dynamicQualityMin = UI._getIntSetting('dynamic_quality_min', 3, 0, 9);
+        UI.rfb.dynamicQualityMax = UI._getIntSetting('dynamic_quality_max', 9, 0, 9);
+        UI.rfb.jpegVideoQuality = UI._getIntSetting('jpeg_video_quality', 5, 0, 9);
+        UI.rfb.webpVideoQuality = UI._getIntSetting('webp_video_quality', 5, 0, 9);
+        UI.rfb.videoArea = UI._getIntSetting('video_area', 65, 1, 100);
+        UI.rfb.videoTime = UI._getIntSetting('video_time', 5, 0);
+        UI.rfb.videoOutTime = UI._getIntSetting('video_out_time', 3, 0);
+        UI.rfb.videoScaling = UI._getIntSetting('video_scaling', 2, 0);
+        UI.rfb.treatLossless = UI._getIntSetting('treat_lossless', 7, 0, 9);
+        UI.rfb.maxVideoResolutionX = UI._getIntSetting('max_video_resolution_x', 960, 1);
+        UI.rfb.maxVideoResolutionY = UI._getIntSetting('max_video_resolution_y', 540, 1);
+        const frameRate = UI._getIntSetting('framerate', null, 1);
+        if (frameRate !== null) {
+            UI.rfb.frameRate = frameRate;
+        }
+        UI.rfb.compressionLevel = UI._getIntSetting('compression', 2, 0, 9);
+        UI.rfb.showDotCursor = UI.getSetting('show_dot', true, false);
+        const idleDisconnect = UI._getIntSetting('idle_disconnect', null, 0);
+        if (idleDisconnect !== null) {
+            UI.rfb.idleDisconnect = idleDisconnect;
+        }
+        UI.rfb.pointerRelative = UI.getSetting('pointer_relative', true, false);
+        UI.rfb.videoQuality = UI._getIntSetting('video_quality', 2, 0, 5);
+        UI.rfb.antiAliasing = normalizeAntiAliasing(UI.getSetting('anti_aliasing', false, 0), 0);
+        UI.rfb.enableWebP = UI.getSetting('enable_webp', true, true);
         UI.rfb.clipboardUp = UI.getSetting('clipboard_up', true, true);
         UI.rfb.clipboardDown = UI.getSetting('clipboard_down', true, true);
         let seamlessClip = UI.getSetting('clipboard_seamless', true, true);
@@ -209,17 +485,17 @@ const UI = {
             UI.rfb.enableQOI = true;
         }
 
-        if (UI.supportsMultiMonitor) {
-            UI.controlChannel = new BroadcastChannel(UI.rfb.connectionID);
-            UI.controlChannel.addEventListener('message', UI.handleControlMessage)
-        }
+        UI._initControlChannel();
 
-        //attach this secondary display to the primary display
-        const screen = UI.rfb.attachSecondaryDisplay(details);
+        //attach or reattach this secondary display to the primary display
+        const screen = isReattach
+            ? UI.rfb.reattachSecondaryDisplay(UI.screen, details)
+            : UI.rfb.attachSecondaryDisplay(details);
         UI.screenID = screen.screenID
         UI.screen = screen
         document.querySelector('title').textContent = 'Display ' + UI.screenID
         window.name = UI.screenID
+        UI._postSecondaryAlive();
 
         if (supportsBinaryClipboard()) {
             // explicitly request permission to the clipboard
@@ -229,13 +505,65 @@ const UI = {
         }
     },
 
+    reattach() {
+        UI.connect(true);
+    },
+
     handleControlMessage(event) {
+        if (!event || !event.data) {
+            return;
+        }
+        if (!UI._matchesSessionScope(event.data.sessionScope)) {
+            return;
+        }
         switch (event.data.eventType) {
             case 'identify':
-                UI.identify(event.data)
+                if (UI._matchesPrimaryOrUnconfirmed(event.data.screenID)) {
+                    UI.identify(event.data);
+                }
                 break;
             case 'secondarydisconnected':
-                UI.updateVisualState('disconnected');
+                if (UI._matchesPrimaryOrUnconfirmed(event.data.screenID)) {
+                    UI.updateVisualState('disconnected');
+                }
+                break;
+            case 'terminate':
+                if (UI._matchesPrimaryOrUnconfirmed(event.data.screenID)) {
+                    UI._terminatingFromPrimary = true;
+                    UI.updateVisualState('disconnected');
+                    try { window.close(); } catch (e) { /* ignore restricted window close */ }
+                }
+                break;
+            case 'probe_secondaries':
+                if (UI.autoReattach || UI.rfb || (UI._getWindowId() && window.localStorage.getItem('autoPlacement') === null)) {
+                    UI._postSecondaryAlive();
+                }
+                break;
+            case 'screenRegistrationConfirmed':
+                if (UI.rfb && UI.rfb._display && Array.isArray(event.data.args) &&
+                    event.data.args[0] === UI.rfb._display.screenID) {
+                    UI.lastPrimaryScreenID = event.data.screenID || null;
+                    UI._pendingPrimaryScreenID = null;
+                    UI._registrationConfirmed = true;
+                }
+                break;
+            case 'primaryconnected':
+                if (UI.autoReattach || (UI._getWindowId() && window.localStorage.getItem('autoPlacement') === null)) {
+                    const incomingPrimaryId = event.data.screenID || null;
+                    if (UI.rfb) {
+                        const activePrimaryId = UI.lastPrimaryScreenID || UI._pendingPrimaryScreenID;
+                        if (activePrimaryId && incomingPrimaryId && activePrimaryId === incomingPrimaryId) {
+                            break;
+                        }
+                        if (UI._registrationConfirmed && activePrimaryId && incomingPrimaryId) {
+                            break;
+                        }
+                        UI.disconnect(true);
+                    }
+                    UI._pendingPrimaryScreenID = incomingPrimaryId;
+                    UI.lastPrimaryScreenID = incomingPrimaryId;
+                    UI.reattach();
+                }
                 break;
         }
     },
@@ -277,7 +605,7 @@ const UI = {
                 if (connect_el.classList.contains("noVNC_hidden")) {
                     connect_el.classList.remove('noVNC_hidden');
                 }
-                UI.disconnect()
+                UI.disconnect(false);
                 break;
             case 'reconnecting':
                 transitionElem.textContent = _("Reconnecting...");
@@ -366,15 +694,16 @@ const UI = {
         document.getElementById('noVNC_status').classList.remove("noVNC_open");
     },
 
-    disconnect() {
+    disconnect(notifyPrimary = true) {
         if (UI.rfb) {
-            UI.rfb.disconnect();
-            if (UI.supportsMultiMonitor) {
-                UI.controlChannel.removeEventListener('message', UI.handleControlMessage);
-                UI.rfb.removeEventListener("connect", UI.connectFinished);
-            }
+            UI.rfb.disconnect(notifyPrimary);
+            UI.rfb.removeEventListener("connect", UI.connectFinished);
             UI.rfb = null;
         }
+        UI.connected = false;
+        UI.lastPrimaryScreenID = null;
+        UI._pendingPrimaryScreenID = null;
+        UI._registrationConfirmed = false;
     },
 
     connectFinished(e) {
@@ -425,22 +754,31 @@ const UI = {
      // Apply remote resizing or local scaling
      applyResizeMode() {
         if (!UI.rfb) return;
-        const resize_setting = UI.getSetting('resize');
+        const resize_setting = normalizeResizeMode(UI.getSetting('resize', false, 'remote'), 'remote');
         UI.rfb.clipViewport = resize_setting !== 'off';
         UI.rfb.scaleViewport = resize_setting === 'scale';
-        UI.rfb.resizeSession = resize_setting === 'remote' || UI.rfb.forcedResolutionX && UI.rfb.forcedResolutionY;
-        UI.rfb.idleDisconnect = UI.getSetting('idle_disconnect');
-        UI.rfb.videoQuality = UI.getSetting('video_quality');
-        UI.rfb.enableWebP = UI.getSetting('enable_webp');
-        UI.rfb.enableHiDpi = UI.getSetting('enable_hidpi');
+        UI.rfb.resizeSession = resize_setting === 'remote' || !!(UI.rfb.forcedResolutionX && UI.rfb.forcedResolutionY);
+        const idleDisconnect = UI._getIntSetting('idle_disconnect', null, 0);
+        if (idleDisconnect !== null) {
+            UI.rfb.idleDisconnect = idleDisconnect;
+        }
+        UI.rfb.videoQuality = UI._getIntSetting('video_quality', 2, 0, 5);
+        UI.rfb.enableWebP = UI.getSetting('enable_webp', true, true);
+        UI.rfb.enableHiDpi = UI.getSetting('enable_hidpi', true, false);
+        UI.rfb.antiAliasing = normalizeAntiAliasing(UI.getSetting('anti_aliasing', false, 0), 0);
     },
 
 }
 
 UI.prime();
-const initialAutoPlacementValue = window.localStorage.getItem('autoPlacement')
+const initialAutoPlacementValue = window.localStorage.getItem('autoPlacement');
+const initialAutoConnect = (typeof window !== 'undefined' && window.location && window.location.search)
+    ? new URLSearchParams(window.location.search).get('autoConnect') === '1'
+    : false;
 
-if ('getScreenDetails' in window && initialAutoPlacementValue === null) {
+if (initialAutoPlacementValue === null || initialAutoConnect) {
     UI.connect();
+} else if (UI.autoReattach) {
+    UI._postSecondaryAlive();
 }
 export default UI;

@@ -21,14 +21,40 @@ self.onconnect = function (e) {
     port.start();
 
     port.onmessage = function (ev) {
-        const {type, screenIndex} = ev.data;
-        if (typeof screenIndex !== 'number')
+        if (!ev || !ev.data || typeof ev.data !== 'object') {
             return;
+        }
+        const {type, screenIndex, screenID} = ev.data;
+        if (type === 'cleanup') {
+            if (screenID && typeof screenIndex === 'number') {
+                rooms.delete(`${screenID}:${screenIndex}`);
+            } else if (screenID) {
+                for (const key of Array.from(rooms.keys())) {
+                    if (String(key).startsWith(`${screenID}:`)) {
+                        rooms.delete(key);
+                    }
+                }
+            } else if (typeof screenIndex === 'number') {
+                rooms.delete(screenIndex);
+            } else {
+                for (const [key, room] of Array.from(rooms.entries())) {
+                    if (room.primaryPort === port || room.secondaryPort === port) {
+                        rooms.delete(key);
+                    }
+                }
+            }
+            return;
+        }
+        if (typeof screenIndex !== 'number') {
+            return;
+        }
 
-        if (!rooms.has(screenIndex))
-            rooms.set(screenIndex, {});
+        const roomKey = screenID ? `${screenID}:${screenIndex}` : screenIndex;
+        if (!rooms.has(roomKey)) {
+            rooms.set(roomKey, {});
+        }
 
-        const room = rooms.get(screenIndex);
+        const room = rooms.get(roomKey);
 
         if (type === 'primary_ready') {
             room.primaryPort = port;
@@ -40,9 +66,12 @@ self.onconnect = function (e) {
 
         if (room.primaryPort && room.secondaryPort) {
             const {port1, port2} = new MessageChannel();
-            room.primaryPort.postMessage({type: 'port', screenIndex, port: port1}, [port1]);
-            room.secondaryPort.postMessage({type: 'port', port: port2}, [port2]);
-            rooms.delete(screenIndex);
+            try {
+                room.primaryPort.postMessage({type: 'port', screenIndex, screenID, port: port1}, [port1]);
+                room.secondaryPort.postMessage({type: 'port', screenIndex, screenID, port: port2}, [port2]);
+            } finally {
+                rooms.delete(roomKey);
+            }
         }
     };
 };

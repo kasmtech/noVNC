@@ -43,6 +43,8 @@ import {
 import {
     buildDprMediaQuery,
     clampNativeClientOffset,
+    normalizeAntiAliasing,
+    normalizeBooleanSetting,
     normalizePixelRatio
 } from "./util/display-scaling.js";
 import { messages } from "./messages.js";
@@ -174,7 +176,9 @@ export default class RFB extends EventTargetMixin {
 
         this._imageRectsSeen = false;
 
-        this._hiDpi = 'hiDpi' in options ? !!options.hiDpi : false;
+        this._hiDpi = 'hiDpi' in options ? normalizeBooleanSetting(options.hiDpi, false) : false;
+        this._pendingSecondaryResizeOnConfirm = false;
+        this._pendingSecondarySettingsSync = false;
         this._enableQOI = false;
         this._videoQuality = 2;
         this._enableWebP = false;
@@ -434,11 +438,22 @@ export default class RFB extends EventTargetMixin {
     get videoQuality() { return this._videoQuality; }
     set videoQuality(quality)
     {
+        if (quality === null || typeof quality === 'undefined' ||
+            (typeof quality === 'string' && quality.trim() === '')) {
+            return;
+        }
+        const parsed = Number(quality);
+        if (!Number.isInteger(parsed) || parsed < 0) {
+            return;
+        }
         //if changing to or from a video quality mode that uses a fixed resolution server side
-        if (this._videoQuality <= 1 || quality <= 1) {
+        if (this._videoQuality !== parsed) {
+            this._pendingSecondarySettingsSync = true;
+        }
+        if (this._videoQuality <= 1 || parsed <= 1) {
             this._pendingApplyResolutionChange = true;
         }
-        this._videoQuality = quality;
+        this._videoQuality = parsed;
         this._pendingApplyEncodingChanges = true;
     }
 
@@ -524,7 +539,11 @@ export default class RFB extends EventTargetMixin {
 
     get antiAliasing() { return this._display.antiAliasing; }
     set antiAliasing(value) {
-        this._display.antiAliasing = value;
+        const normalized = normalizeAntiAliasing(value, 0);
+        if (normalized !== this._display.antiAliasing) {
+            this._display.antiAliasing = normalized;
+            this._pendingSecondarySettingsSync = true;
+        }
     }
 
     get jpegVideoQuality() { return this._jpegVideoQuality; }
@@ -808,8 +827,9 @@ export default class RFB extends EventTargetMixin {
 
     get enableHiDpi() { return this._hiDpi; }
     set enableHiDpi(value) {
-        if (value !== this._hiDpi) {
-            this._hiDpi = value;
+        const normalized = normalizeBooleanSetting(value, false);
+        if (normalized !== this._hiDpi) {
+            this._hiDpi = normalized;
             this._pendingApplyResolutionChange = true;
             this._display.applyServerResolution(0, 0, 0);
         }
@@ -891,7 +911,16 @@ export default class RFB extends EventTargetMixin {
     refreshSecondaryDisplays() {
         //send secondary displays new settings
         if (this._display.screens.length > 1) {
-            this._proxyRFBMessage('applySettings', [ this._hiDpi, this._clipViewport, this._scaleViewport, this._resizeSession, this._videoQuality, this._forcedResolutionX, this._forcedResolutionY ]);
+            this._proxyRFBMessage('applySettings', [
+                this._hiDpi,
+                this._clipViewport,
+                this._scaleViewport,
+                this._resizeSession,
+                this._videoQuality,
+                this._forcedResolutionX,
+                this._forcedResolutionY,
+                this.antiAliasing
+            ]);
         }
     }
 
@@ -1024,11 +1053,20 @@ export default class RFB extends EventTargetMixin {
                 }
             }
 
+            if (this._pendingSecondarySettingsSync && !this._pendingApplyResolutionChange &&
+                this._display.screens.length > 1) {
+                this.refreshSecondaryDisplays();
+            }
+
             this._pendingApplyVideoRes = false;
             this._pendingApplyEncodingChanges = false;
             this._pendingApplyResolutionChange = false;
+            this._pendingSecondarySettingsSync = false;
         } else if (!this._isPrimaryDisplay) {
+            const prevScreenW = this._display.screens[0]?.serverWidth || 0;
+            const prevScreenH = this._display.screens[0]?.serverHeight || 0;
             if (this._pendingApplyResolutionChange) {
+                this._screenSize();
                 if (this._scaleViewport && this._clipViewport) {
                     this._updateClip();
                 }
@@ -1037,8 +1075,16 @@ export default class RFB extends EventTargetMixin {
                     this._updateClip();
                 }
             }
+            const curScreenW = this._display.screens[0]?.serverWidth || 0;
+            const curScreenH = this._display.screens[0]?.serverHeight || 0;
+            const resolutionChanged = this._pendingApplyResolutionChange ||
+                curScreenW !== prevScreenW || curScreenH !== prevScreenH ||
+                (curScreenW > 0 && curScreenH > 0 &&
+                 (this._display.width !== curScreenW || this._display.height !== curScreenH));
+            this._pendingApplyResolutionChange = false;
+            this._pendingSecondarySettingsSync = false;
 
-            if (this._resizeSession || (this._forcedResolutionX && this._forcedResolutionY)) {
+            if (resolutionChanged && (this._resizeSession || (this._forcedResolutionX && this._forcedResolutionY))) {
                 this._requestRemoteResize();
             }
         }
@@ -1798,6 +1844,8 @@ export default class RFB extends EventTargetMixin {
             }
 
             this._registerSecondaryDisplay(this._display.screens[0], details);
+        } else if (!this._isPrimaryDisplay) {
+            this._pendingSecondaryResizeOnConfirm = true;
         }
     }
 
@@ -2007,6 +2055,7 @@ export default class RFB extends EventTargetMixin {
                     }
                     let screenIndex = this._display.addScreen(event.data.screenID, event.data.width, event.data.height, event.data.pixelRatio, event.data.containerHeight, event.data.containerWidth, event.data.scale, event.data.serverWidth, event.data.serverHeight, event.data.x, event.data.y, event.data.windowId);
                     this._proxyRFBMessage('screenRegistrationConfirmed', [ this._display.screens[screenIndex].screenID, screenIndex ]);
+                    this.refreshSecondaryDisplays();
                     this._sendEncodings();
                     clearTimeout(this._resizeTimeout);
                     this._resizeTimeout = setTimeout(this._requestRemoteResize.bind(this), 500);
@@ -2015,6 +2064,7 @@ export default class RFB extends EventTargetMixin {
                     break;
                 case 'reattach':
                     let changes = this._display.addScreen(event.data.screenID, event.data.width, event.data.height, event.data.pixelRatio, event.data.containerHeight, event.data.containerWidth, event.data.scale, event.data.serverWidth, event.data.serverHeight, event.data.x, event.data.y, event.data.windowId);
+                    this.refreshSecondaryDisplays();
 
                     clearTimeout(this._resizeTimeout);
                     this._resizeTimeout = setTimeout(this._requestRemoteResize.bind(this), 500);
@@ -2115,18 +2165,33 @@ export default class RFB extends EventTargetMixin {
                     window.close();
                     break;
                 case 'applySettings':
-                    if (!this._isPrimaryDisplay) {
-                        this.enableHiDpi = event.data.args[0];
-                        this.clipViewport = event.data.args[1];
-                        this.scaleViewport = event.data.args[2];
-                        this.resizeSession = event.data.args[3];
-                        this.videoQuality = event.data.args[4];
+                    if (!this._isPrimaryDisplay && Array.isArray(event.data.args)) {
+                        const prevHiDpi = this._hiDpi;
+                        const prevClip = this._clipViewport;
+                        const prevScale = this._scaleViewport;
+                        const prevResize = this._resizeSession;
+                        this.enableHiDpi = normalizeBooleanSetting(event.data.args[0], false);
+                        this.clipViewport = normalizeBooleanSetting(event.data.args[1], false);
+                        const nextScaleViewport = normalizeBooleanSetting(event.data.args[2], false);
+                        const nextResizeSession = normalizeBooleanSetting(event.data.args[3], false);
+                        this.resizeSession = nextResizeSession;
+                        this.scaleViewport = nextScaleViewport;
+                        if (event.data.args.length > 4) {
+                            this.videoQuality = event.data.args[4];
+                        }
+                        if (event.data.args.length > 7) {
+                            this.antiAliasing = normalizeAntiAliasing(event.data.args[7], 0);
+                        }
                         //TODO: add support for forced static resolution for multiple monitors
                         //this._forcedResolutionX = event.data.args[5];
                         //this._forcedResolutionY = event.data.args[6];
 
-                        //TODO, do we need to do this twice
-                        this.scaleViewport = event.data.args[3];
+                        if (this._hiDpi === prevHiDpi &&
+                            this._clipViewport === prevClip &&
+                            this._scaleViewport === prevScale &&
+                            this._resizeSession === prevResize) {
+                            this._pendingApplyResolutionChange = false;
+                        }
                         this.updateConnectionSettings();
                     }
 
@@ -2145,6 +2210,12 @@ export default class RFB extends EventTargetMixin {
                 case 'screenRegistrationConfirmed':
                     if (event.data.args[0] == this._display.screenID) {
                         this._display.screens[0].screenIndex = event.data.args[1];
+                        if (this._pendingSecondaryResizeOnConfirm) {
+                            this._pendingSecondaryResizeOnConfirm = false;
+                            if (this._resizeSession || (this._forcedResolutionX && this._forcedResolutionY)) {
+                                this._requestRemoteResize();
+                            }
+                        }
                     }
                     break;
             }

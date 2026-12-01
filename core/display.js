@@ -30,7 +30,11 @@ import {
 export const MAX_FB_DIMENSION = 8192;
 
 export function clampDimension(value) {
-    return Math.min(Math.max(0, Math.floor(value)), MAX_FB_DIMENSION);
+    const num = Number(value);
+    if (!Number.isFinite(num)) {
+        return 0;
+    }
+    return Math.min(Math.max(0, Math.floor(num)), MAX_FB_DIMENSION);
 }
 
 export default class Display {
@@ -798,7 +802,8 @@ export default class Display {
 
     viewportChangeSize(width, height) {
 
-        const singleUnclipped = !this._clipViewport &&
+        const singleUnclipped = this._isPrimaryDisplay !== false &&
+            !this._clipViewport &&
             this._screens.length === 1 &&
             (!Array.isArray(this._serverScreenRects) || this._serverScreenRects.length <= 1);
         if (singleUnclipped ||
@@ -2322,7 +2327,8 @@ export default class Display {
             if (this._target && (this._target.style.margin === '0px' || this._target.style.margin === '0')) {
                 this._target.style.margin = 'auto';
             }
-            const singleUnclipped = !this._clipViewport &&
+            const singleUnclipped = this._isPrimaryDisplay !== false &&
+                !this._clipViewport &&
                 this._screens.length === 1 &&
                 (!Array.isArray(this._serverScreenRects) || this._serverScreenRects.length <= 1);
             const backingW = (singleUnclipped && this._fbWidth > 0) ? this._fbWidth : vp.serverWidth;

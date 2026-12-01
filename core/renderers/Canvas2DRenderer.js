@@ -2,7 +2,7 @@ import * as Log from "../util/logging";
 import { perfLogger } from '../util/performance-logger.js';
 import { placeOverCanvas } from "../util/element.js";
 import {clampDimension} from "../display";
-import { resolveImageRendering } from "../util/display-scaling.js";
+import { resolveImageRendering, normalizeAntiAliasing } from "../util/display-scaling.js";
 
 export class Canvas2DRenderer {
     constructor(canvas, backbuffer) {
@@ -80,7 +80,7 @@ export class Canvas2DRenderer {
     }
 
     set antiAliasing(value) {
-        this._antiAliasing = value;
+        this._antiAliasing = normalizeAntiAliasing(value, 0);
     }
 
     get transparentOverlayImg() {

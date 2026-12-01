@@ -20,6 +20,54 @@ export function normalizePixelRatio(pixelRatio) {
 }
 
 /**
+ * Normalize a boolean setting (accepting booleans, numbers, and case-insensitive
+ * strings like "true"/"false"/"1"/"0"/"yes"/"no").
+ * @param {*} value
+ * @param {boolean} [fallback=false]
+ * @returns {boolean}
+ */
+export function normalizeBooleanSetting(value, fallback = false) {
+    if (typeof value === 'boolean') {
+        return value;
+    }
+    if (typeof value === 'number') {
+        return Number.isFinite(value) ? value !== 0 : Boolean(fallback);
+    }
+    if (typeof value === 'string') {
+        const normalized = value.trim().toLowerCase();
+        if (normalized === 'true' || normalized === '1' || normalized === 'yes') {
+            return true;
+        }
+        if (normalized === 'false' || normalized === '0' || normalized === 'no') {
+            return false;
+        }
+        return Boolean(fallback);
+    }
+    return Boolean(fallback);
+}
+
+/**
+ * Normalize an anti-aliasing mode (0 = auto, 1 = smooth, 2 = crisp) from
+ * numeric or string inputs, falling back safely to 0 on invalid/null values.
+ * @param {*} value
+ * @param {number} [fallback=0]
+ * @returns {number}
+ */
+export function normalizeAntiAliasing(value, fallback = 0) {
+    const safeFallback = (fallback === 1 || fallback === 2) ? fallback : 0;
+    if (typeof value === 'number') {
+        return (value === 0 || value === 1 || value === 2) ? value : safeFallback;
+    }
+    if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (trimmed === '0' || trimmed === '1' || trimmed === '2') {
+            return Number(trimmed);
+        }
+    }
+    return safeFallback;
+}
+
+/**
  * Build a tolerance-bounded resolution media query around the given DPR so
  * fractional DPRs (e.g. ChromeOS 2560/2327) reliably match despite CSS dppx/dpi
  * float rounding.
@@ -174,13 +222,14 @@ export function isCrispScale(factor, devicePixelRatio) {
  * @returns {string|null}
  */
 export function resolveImageRendering(antiAliasing, factor, devicePixelRatio, viewPortWidth, isFirefox) {
+    const mode = normalizeAntiAliasing(antiAliasing, 0);
     const isCrisp = isCrispScale(factor, devicePixelRatio);
     const crispValue = isFirefox ? 'crisp-edges' : 'pixelated';
 
-    if (antiAliasing === 2 || (antiAliasing === 0 && isCrisp && viewPortWidth > 0)) {
+    if (mode === 2 || (mode === 0 && isCrisp && viewPortWidth > 0)) {
         return crispValue;
     }
-    if (antiAliasing === 1 || (antiAliasing === 0 && !isCrisp)) {
+    if (mode === 1 || (mode === 0 && !isCrisp)) {
         return 'auto';
     }
     return null;
@@ -204,10 +253,11 @@ export function resolveWebGLTextureFilter(
     targetWidth,
     targetHeight
 ) {
-    if (antiAliasing === 2) {
+    const mode = normalizeAntiAliasing(antiAliasing, 0);
+    if (mode === 2) {
         return 'NEAREST';
     }
-    if (antiAliasing === 1) {
+    if (mode === 1) {
         return 'LINEAR';
     }
     const matchesTarget = frameDisplayWidth == null ||
@@ -245,6 +295,16 @@ export function computeScreenLayout({
     antiAliasing
 }) {
     const pixelRatio = normalizePixelRatio(devicePixelRatio);
+    const isHiDpi = normalizeBooleanSetting(hiDpi, false);
+    const isDisableLimit = normalizeBooleanSetting(disableLimit, false);
+    const isDisableScaling = normalizeBooleanSetting(disableScaling, false);
+    const isClipViewport = normalizeBooleanSetting(clipViewport, false);
+    const isIgnoreServerReported = normalizeBooleanSetting(ignoreServerReported, false);
+    const aaMode = normalizeAntiAliasing(antiAliasing, 0);
+    const repServerW = (Number.isFinite(serverReportedWidth) && serverReportedWidth > 0) ? Math.floor(serverReportedWidth) : 0;
+    const repServerH = (Number.isFinite(serverReportedHeight) && serverReportedHeight > 0) ? Math.floor(serverReportedHeight) : 0;
+    const curServerW = (Number.isFinite(currentServerWidth) && currentServerWidth > 0) ? Math.floor(currentServerWidth) : 0;
+    const curServerH = (Number.isFinite(currentServerHeight) && currentServerHeight > 0) ? Math.floor(currentServerHeight) : 0;
     const cssWidth = (Number.isFinite(parentWidth) && parentWidth > 0) ? parentWidth : 0;
     const cssHeight = (Number.isFinite(parentHeight) && parentHeight > 0) ? parentHeight : 0;
     const containerWidth = floorEvenDimension(cssWidth);
@@ -273,7 +333,7 @@ export function computeScreenLayout({
 
     if (
         naturalWidth > 1280 &&
-        !disableLimit &&
+        !isDisableLimit &&
         resolutionQuality == 1 &&
         streamMode == encodings.pseudoEncodingStreamingModeJpegWebp
     ) {
@@ -282,13 +342,13 @@ export function computeScreenLayout({
         naturalQualityCap = true;
     } else if (
         resolutionQuality == 0 &&
-        !disableLimit &&
+        !isDisableLimit &&
         streamMode == encodings.pseudoEncodingStreamingModeJpegWebp
     ) {
         naturalWidth = 1280;
         naturalHeight = 720;
         naturalQualityCap = true;
-    } else if (hiDpi) {
+    } else if (isHiDpi) {
         if (!hasForcedResolution && physicalWidth > 0 && physicalHeight > 0) {
             naturalWidth = toEvenDimension(physicalWidth);
             naturalHeight = toEvenDimension(physicalHeight);
@@ -296,7 +356,7 @@ export function computeScreenLayout({
             naturalWidth = toEvenDimension(naturalWidth * pixelRatio);
             naturalHeight = toEvenDimension(naturalHeight * pixelRatio);
         }
-    } else if (antiAliasing === 0 && pixelRatio > 1 && naturalWidth < 1000 && naturalWidth > 0) {
+    } else if (aaMode === 0 && pixelRatio > 1 && naturalWidth < 1000 && naturalWidth > 0) {
         const reportedWidth = naturalWidth;
         const reportedHeight = naturalHeight;
         const targetDevicePixelRatio = pixelRatio > 2 ? 2 : 1.5;
@@ -308,7 +368,7 @@ export function computeScreenLayout({
             reportedHeight,
             scaleRatio
         };
-    } else if (!hasForcedResolution && !disableScaling && Math.abs(pixelRatio - 1) < 1e-4 && physicalWidth > 0 && physicalHeight > 0) {
+    } else if (!hasForcedResolution && !isDisableScaling && Math.abs(pixelRatio - 1) < 1e-4 && physicalWidth > 0 && physicalHeight > 0) {
         naturalWidth = toEvenDimension(physicalWidth);
         naturalHeight = toEvenDimension(physicalHeight);
     } else {
@@ -323,38 +383,38 @@ export function computeScreenLayout({
     let smallDeviceAutoScale = naturalSmallDeviceAutoScale;
 
     if (
-        !ignoreServerReported &&
-        (serverReportedWidth > 0 && serverReportedHeight > 0) &&
+        !isIgnoreServerReported &&
+        (repServerW > 0 && repServerH > 0) &&
         !hasForcedResolution &&
         (
-            disableScaling ||
+            isDisableScaling ||
             (
-                (serverReportedWidth !== currentServerWidth || serverReportedHeight !== currentServerHeight) &&
-                (serverReportedWidth !== naturalWidth || serverReportedHeight !== naturalHeight)
+                (repServerW !== curServerW || repServerH !== curServerH) &&
+                (repServerW !== naturalWidth || repServerH !== naturalHeight)
             )
         )
     ) {
-        height = serverReportedHeight;
-        width = serverReportedWidth;
+        height = repServerH;
+        width = repServerW;
         usedServerReported = true;
         usedQualityCap = false;
         smallDeviceAutoScale = null;
     }
 
     const nativeEligible = Boolean(
-        !disableScaling &&
-        !clipViewport &&
+        !isDisableScaling &&
+        !isClipViewport &&
         !hasForcedResolution &&
         !usedQualityCap &&
         !usedServerReported &&
-        (hiDpi || Math.abs(pixelRatio - 1) < 1e-4)
+        (isHiDpi || Math.abs(pixelRatio - 1) < 1e-4)
     );
 
     let scale;
     if (nativeEligible && width > 0 && height > 0 && physicalWidth >= width && physicalHeight >= height) {
         scale = 1 / pixelRatio;
     } else {
-        const useExactCssFit = ((hiDpi && Math.abs(pixelRatio - 1) >= 1e-4) || usedServerReported) &&
+        const useExactCssFit = ((isHiDpi && Math.abs(pixelRatio - 1) >= 1e-4) || usedServerReported) &&
             cssWidth > 0 && cssHeight > 0;
         const fitWidth = useExactCssFit ? cssWidth : containerWidth;
         const fitHeight = useExactCssFit ? cssHeight : containerHeight;

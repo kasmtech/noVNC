@@ -18,6 +18,8 @@ import {
     isCrispScale,
     isNativeSurfaceActive,
     isOneToOneScale,
+    normalizeAntiAliasing,
+    normalizeBooleanSetting,
     normalizePixelRatio,
     parsePositiveDimension,
     resolveImageRendering,
@@ -1697,6 +1699,249 @@ describe('Display fractional-DPR scaling helpers and integration', function () {
             } finally {
                 restoreProp(savedCreateImageBitmap);
             }
+        });
+
+        it('validates boolean/antiAliasing inputs, prevents stale unclipped backing height on secondary displays, and syncs applySettings without looping', function () {
+            // 1. Boolean and antiAliasing normalization guards against string 'false' and null/'0'
+            expect(normalizeBooleanSetting(true, false)).to.equal(true);
+            expect(normalizeBooleanSetting('true', false)).to.equal(true);
+            expect(normalizeBooleanSetting('1', false)).to.equal(true);
+            expect(normalizeBooleanSetting('false', true)).to.equal(false);
+            expect(normalizeBooleanSetting('0', true)).to.equal(false);
+            expect(normalizeBooleanSetting('no', true)).to.equal(false);
+            expect(normalizeBooleanSetting(null, true)).to.equal(true);
+            expect(normalizeBooleanSetting('invalid', false)).to.equal(false);
+
+            expect(normalizeAntiAliasing(null, 0)).to.equal(0);
+            expect(normalizeAntiAliasing(undefined, 0)).to.equal(0);
+            expect(normalizeAntiAliasing('', 0)).to.equal(0);
+            expect(normalizeAntiAliasing(NaN, 0)).to.equal(0);
+            expect(normalizeAntiAliasing('0', 1)).to.equal(0);
+            expect(normalizeAntiAliasing('1', 0)).to.equal(1);
+            expect(normalizeAntiAliasing('2', 0)).to.equal(2);
+            expect(normalizeAntiAliasing(99, 0)).to.equal(0);
+
+            // Unparsed null or '0' antiAliasing must still produce crisp rendering at 110% DPR (1.1001288890838623)
+            const dpr110 = 1.1001288890838623;
+            expect(resolveImageRendering(null, 1 / dpr110, dpr110, 2280, false)).to.equal('pixelated');
+            expect(resolveImageRendering('0', 1 / dpr110, dpr110, 2280, false)).to.equal('pixelated');
+            expect(resolveWebGLTextureFilter(null, true, 2508, 1344, 2508, 1344)).to.equal('NEAREST');
+
+            const c2dTarget = makeMockCanvas(2508, 1344);
+            const c2dBack = makeMockCanvas(2508, 1344);
+            const c2dRenderer = new Canvas2DRenderer(c2dTarget, c2dBack);
+            c2dRenderer.antiAliasing = null;
+            expect(c2dRenderer.antiAliasing).to.equal(0);
+            c2dRenderer.antiAliasing = '2';
+            expect(c2dRenderer.antiAliasing).to.equal(2);
+            c2dRenderer.antiAliasing = 'invalid';
+            expect(c2dRenderer.antiAliasing).to.equal(0);
+
+            // 2. Secondary display (_isPrimaryDisplay === false) must never stay stuck on stale _fbHeight=1268 when vp.serverHeight=1220
+            setWindowDpr(dpr110);
+            const secTarget = makeMockCanvas(2278, 1268);
+            const secBack = makeMockCanvas(2278, 1268);
+            const secContainer = {
+                getBoundingClientRect: () => ({ width: 2279.73, height: 1221.68, left: 0, top: 0 })
+            };
+            secTarget.parentNode = secContainer;
+            const secRenderer = new Canvas2DRenderer(secTarget, secBack);
+            secRenderer.antiAliasing = null;
+            const secDisplay = {
+                _isPrimaryDisplay: false,
+                _scale: 1,
+                _clipViewport: false,
+                _fbWidth: 2278,
+                _fbHeight: 1268,
+                _container: secContainer,
+                _target: secTarget,
+                _renderer: secRenderer,
+                _devicePixelWidth: 2508,
+                _devicePixelHeight: 1344,
+                _devicePixelObserverDpr: dpr110,
+                _nativeSurfaceEligible: false,
+                _nativeSurfaceActive: false,
+                _serverScreenRects: [],
+                _screens: [{
+                    x: 0,
+                    y: 0,
+                    width: 2278,
+                    height: 1220,
+                    serverWidth: 2278,
+                    serverHeight: 1220,
+                    serverReportedWidth: 0,
+                    serverReportedHeight: 0,
+                    scale: 1,
+                    pixelRatio: dpr110
+                }],
+                _pushAsyncFrame() {},
+                _fillNativePaddingStrip: Display.prototype._fillNativePaddingStrip,
+                _rescale: Display.prototype._rescale,
+                viewportChangeSize: Display.prototype.viewportChangeSize,
+                viewportChangePos() {}
+            };
+
+            secDisplay._rescale(1);
+            expect(secTarget.width).to.equal(2278);
+            expect(secTarget.height).to.equal(1220);
+            expect(secTarget.style.width).to.equal('2278px');
+            expect(secTarget.style.height).to.equal('1220px');
+
+            // 3. Switching secondary display to HiDPI=true at 110% DPR achieves crisp 1:1 2508x1344 native backing
+            const layout = computeScreenLayout({
+                parentWidth: 2279.73,
+                parentHeight: 1221.68,
+                devicePixelWidth: 2508,
+                devicePixelHeight: 1344,
+                devicePixelObserverDpr: dpr110,
+                devicePixelRatio: dpr110,
+                resolutionQuality: 2,
+                hiDpi: 'true',
+                disableLimit: false,
+                disableScaling: false,
+                clipViewport: false,
+                streamMode: encodings.pseudoEncodingStreamingModeJpegWebp,
+                antiAliasing: null
+            });
+            expect(layout.serverWidth).to.equal(2508);
+            expect(layout.serverHeight).to.equal(1344);
+            expect(layout.nativeEligible).to.equal(true);
+            secDisplay._fbWidth = layout.serverWidth;
+            secDisplay._fbHeight = layout.serverHeight;
+            secDisplay._screens[0].width = layout.width;
+            secDisplay._screens[0].height = layout.height;
+            secDisplay._screens[0].serverWidth = layout.serverWidth;
+            secDisplay._screens[0].serverHeight = layout.serverHeight;
+            secDisplay._screens[0].scale = layout.scale;
+            secDisplay._nativeSurfaceEligible = layout.nativeEligible;
+            secDisplay._rescale(layout.scale);
+            expect(secDisplay._nativeSurfaceActive).to.equal(true);
+            expect(secTarget.width).to.equal(2508);
+            expect(secTarget.height).to.equal(1344);
+            expect(secTarget.style.width).to.equal('100%');
+            expect(secTarget.style.height).to.equal('100%');
+            expect(secTarget.style.imageRendering).to.equal(expectedCrisp);
+
+            // 4. RFB applySettings + input coercion + pre-confirm resize retry + anti-loop check
+            let remoteResizeCalls = 0;
+            const secRfbStub = {
+                _isPrimaryDisplay: false,
+                _hiDpi: false,
+                _clipViewport: true,
+                _scaleViewport: false,
+                _resizeSession: true,
+                _videoQuality: 2,
+                _forcedResolutionX: null,
+                _forcedResolutionY: null,
+                _pendingApplyResolutionChange: false,
+                _pendingApplyEncodingChanges: false,
+                _pendingApplyVideoRes: false,
+                _pendingSecondaryResizeOnConfirm: false,
+                _pendingSecondarySettingsSync: false,
+                _display: {
+                    screenID: 'sec-110',
+                    get screenIndex() { return this.screens[0].screenIndex === 0 ? -1 : this.screens[0].screenIndex; },
+                    screens: [{ screenID: 'sec-110', screenIndex: 0, serverWidth: 2278, serverHeight: 1268 }],
+                    width: 2278,
+                    height: 1268,
+                    _antiAliasing: 0,
+                    get antiAliasing() { return this._antiAliasing; },
+                    set antiAliasing(v) { this._antiAliasing = normalizeAntiAliasing(v, 0); },
+                    applyServerResolution() {},
+                },
+                _screenSize() {
+                    this._display.screens[0].serverWidth = this._hiDpi ? 2508 : 2278;
+                    this._display.screens[0].serverHeight = this._hiDpi ? 1344 : 1220;
+                    return { screens: this._display.screens };
+                },
+                _updateClip() {},
+                _updateScale() {},
+                _requestRemoteResize() {
+                    if (this._display.screenIndex > 0) {
+                        remoteResizeCalls++;
+                        this._display.width = this._display.screens[0].serverWidth;
+                        this._display.height = this._display.screens[0].serverHeight;
+                    } else {
+                        this._pendingSecondaryResizeOnConfirm = true;
+                    }
+                },
+                get enableHiDpi() { return this._hiDpi; },
+                set enableHiDpi(v) {
+                    const normalized = normalizeBooleanSetting(v, false);
+                    if (normalized !== this._hiDpi) {
+                        this._hiDpi = normalized;
+                        this._pendingApplyResolutionChange = true;
+                        this._display.applyServerResolution(0, 0, 0);
+                    }
+                },
+                get clipViewport() { return this._clipViewport; },
+                set clipViewport(v) { this._clipViewport = v; },
+                get scaleViewport() { return this._scaleViewport; },
+                set scaleViewport(v) {
+                    if (this._scaleViewport !== v) {
+                        this._scaleViewport = v;
+                        this._pendingApplyResolutionChange = true;
+                    }
+                },
+                get resizeSession() { return this._resizeSession; },
+                set resizeSession(v) {
+                    this._resizeSession = v;
+                    if (v) {
+                        this.scaleViewport = true;
+                        this._pendingApplyResolutionChange = true;
+                    }
+                },
+                get videoQuality() { return this._videoQuality; },
+                set videoQuality(q) {
+                    const desc = Object.getOwnPropertyDescriptor(RFB.prototype, 'videoQuality');
+                    desc.set.call(this, q);
+                },
+                get antiAliasing() { return this._display.antiAliasing; },
+                set antiAliasing(v) {
+                    const desc = Object.getOwnPropertyDescriptor(RFB.prototype, 'antiAliasing');
+                    desc.set.call(this, v);
+                },
+                updateConnectionSettings: RFB.prototype.updateConnectionSettings,
+                _handleControlMessage: RFB.prototype._handleControlMessage,
+            };
+
+            // 'false' string must NOT enable HiDPI; NaN/null videoQuality must be ignored
+            secRfbStub.enableHiDpi = 'false';
+            expect(secRfbStub.enableHiDpi).to.equal(false);
+            secRfbStub.videoQuality = NaN;
+            secRfbStub.videoQuality = '';
+            expect(secRfbStub.videoQuality).to.equal(2);
+
+            // Resize triggered while unconfirmed queues _pendingSecondaryResizeOnConfirm and flushes on confirm
+            secRfbStub._scaleViewport = true;
+            secRfbStub._handleControlMessage({
+                data: { eventType: 'applySettings', args: [true, true, true, true, 2, null, null, 2] }
+            });
+            expect(secRfbStub.enableHiDpi).to.equal(true);
+            expect(secRfbStub.scaleViewport).to.equal(true);
+            expect(secRfbStub.antiAliasing).to.equal(2);
+            expect(secRfbStub._pendingSecondaryResizeOnConfirm).to.equal(true);
+            expect(remoteResizeCalls).to.equal(0);
+
+            secRfbStub._handleControlMessage({
+                data: { eventType: 'screenRegistrationConfirmed', args: ['sec-110', 1] }
+            });
+            expect(secRfbStub._pendingSecondaryResizeOnConfirm).to.equal(false);
+            expect(remoteResizeCalls).to.equal(1);
+
+            // Repeating identical applySettings must NOT trigger an infinite reattach/resize loop
+            secRfbStub._handleControlMessage({
+                data: { eventType: 'applySettings', args: [true, true, true, true, 2, null, null, 2] }
+            });
+            expect(remoteResizeCalls).to.equal(1);
+
+            // Non-overwriting scaleViewport check when resizeSession=false & scaleViewport=true
+            secRfbStub._handleControlMessage({
+                data: { eventType: 'applySettings', args: [true, true, true, false, 2, null, null, 0] }
+            });
+            expect(secRfbStub.scaleViewport).to.equal(true);
+            expect(secRfbStub.resizeSession).to.equal(false);
+            expect(secRfbStub.antiAliasing).to.equal(0);
         });
     });
 });

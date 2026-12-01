@@ -147,7 +147,7 @@ export function resolveObservedDevicePixelSize(
  */
 export function isOneToOneScale(factor, devicePixelRatio) {
     const dpr = normalizePixelRatio(devicePixelRatio);
-    return Number.isFinite(factor) && Math.abs(factor * dpr - 1) < 1e-3;
+    return Number.isFinite(factor) && Math.abs(factor * dpr - 1) < 1e-4;
 }
 
 /**
@@ -264,58 +264,81 @@ export function computeScreenLayout({
     const parsedMaxHeight = parsePositiveDimension(maxHeight);
     const hasForcedResolution = parsedMaxWidth !== null || parsedMaxHeight !== null;
 
-    let width = parsedMaxWidth !== null ? parsedMaxWidth : containerWidth;
-    let height = parsedMaxHeight !== null ? parsedMaxHeight : containerHeight;
-    let usedServerReported = false;
-    let usedQualityCap = false;
-    let smallDeviceAutoScale = null;
+    const baseWidth = parsedMaxWidth !== null ? parsedMaxWidth : containerWidth;
+    const baseHeight = parsedMaxHeight !== null ? parsedMaxHeight : containerHeight;
+    let naturalWidth = baseWidth;
+    let naturalHeight = baseHeight;
+    let naturalQualityCap = false;
+    let naturalSmallDeviceAutoScale = null;
 
     if (
-        !ignoreServerReported &&
-        (serverReportedWidth > 0 && serverReportedHeight > 0) &&
-        (
-            disableScaling ||
-            (serverReportedWidth !== currentServerWidth || serverReportedHeight !== currentServerHeight)
-        ) &&
-        !hasForcedResolution
+        naturalWidth > 1280 &&
+        !disableLimit &&
+        resolutionQuality == 1 &&
+        streamMode == encodings.pseudoEncodingStreamingModeJpegWebp
     ) {
-        height = serverReportedHeight;
-        width = serverReportedWidth;
-        usedServerReported = true;
-    } else if (width > 1280 && !disableLimit && resolutionQuality == 1 && streamMode == encodings.pseudoEncodingStreamingModeJpegWebp) {
-        height = toEvenDimension(1280 * (height / width));
-        width = 1280;
-        usedQualityCap = true;
-    } else if (resolutionQuality == 0 && !disableLimit && streamMode == encodings.pseudoEncodingStreamingModeJpegWebp) {
-        width = 1280;
-        height = 720;
-        usedQualityCap = true;
+        naturalHeight = toEvenDimension(1280 * (naturalHeight / naturalWidth));
+        naturalWidth = 1280;
+        naturalQualityCap = true;
+    } else if (
+        resolutionQuality == 0 &&
+        !disableLimit &&
+        streamMode == encodings.pseudoEncodingStreamingModeJpegWebp
+    ) {
+        naturalWidth = 1280;
+        naturalHeight = 720;
+        naturalQualityCap = true;
     } else if (hiDpi) {
         if (!hasForcedResolution && physicalWidth > 0 && physicalHeight > 0) {
-            width = toEvenDimension(physicalWidth);
-            height = toEvenDimension(physicalHeight);
+            naturalWidth = toEvenDimension(physicalWidth);
+            naturalHeight = toEvenDimension(physicalHeight);
         } else {
-            width = toEvenDimension(width * pixelRatio);
-            height = toEvenDimension(height * pixelRatio);
+            naturalWidth = toEvenDimension(naturalWidth * pixelRatio);
+            naturalHeight = toEvenDimension(naturalHeight * pixelRatio);
         }
-    } else if (antiAliasing === 0 && pixelRatio > 1 && width < 1000 && width > 0) {
-        const reportedWidth = width;
-        const reportedHeight = height;
+    } else if (antiAliasing === 0 && pixelRatio > 1 && naturalWidth < 1000 && naturalWidth > 0) {
+        const reportedWidth = naturalWidth;
+        const reportedHeight = naturalHeight;
         const targetDevicePixelRatio = pixelRatio > 2 ? 2 : 1.5;
         const scaleRatio = pixelRatio / targetDevicePixelRatio;
-        width = toEvenDimension(width * scaleRatio);
-        height = toEvenDimension(height * scaleRatio);
-        smallDeviceAutoScale = {
+        naturalWidth = toEvenDimension(naturalWidth * scaleRatio);
+        naturalHeight = toEvenDimension(naturalHeight * scaleRatio);
+        naturalSmallDeviceAutoScale = {
             reportedWidth,
             reportedHeight,
             scaleRatio
         };
     } else if (!hasForcedResolution && !disableScaling && Math.abs(pixelRatio - 1) < 1e-4 && physicalWidth > 0 && physicalHeight > 0) {
-        width = toEvenDimension(physicalWidth);
-        height = toEvenDimension(physicalHeight);
+        naturalWidth = toEvenDimension(physicalWidth);
+        naturalHeight = toEvenDimension(physicalHeight);
     } else {
-        width = toEvenDimension(width);
-        height = toEvenDimension(height);
+        naturalWidth = toEvenDimension(naturalWidth);
+        naturalHeight = toEvenDimension(naturalHeight);
+    }
+
+    let width = naturalWidth;
+    let height = naturalHeight;
+    let usedServerReported = false;
+    let usedQualityCap = naturalQualityCap;
+    let smallDeviceAutoScale = naturalSmallDeviceAutoScale;
+
+    if (
+        !ignoreServerReported &&
+        (serverReportedWidth > 0 && serverReportedHeight > 0) &&
+        !hasForcedResolution &&
+        (
+            disableScaling ||
+            (
+                (serverReportedWidth !== currentServerWidth || serverReportedHeight !== currentServerHeight) &&
+                (serverReportedWidth !== naturalWidth || serverReportedHeight !== naturalHeight)
+            )
+        )
+    ) {
+        height = serverReportedHeight;
+        width = serverReportedWidth;
+        usedServerReported = true;
+        usedQualityCap = false;
+        smallDeviceAutoScale = null;
     }
 
     const nativeEligible = Boolean(
@@ -324,7 +347,6 @@ export function computeScreenLayout({
         !hasForcedResolution &&
         !usedQualityCap &&
         !usedServerReported &&
-        screenCount === 1 &&
         (hiDpi || Math.abs(pixelRatio - 1) < 1e-4)
     );
 
@@ -332,8 +354,12 @@ export function computeScreenLayout({
     if (nativeEligible && width > 0 && height > 0 && physicalWidth >= width && physicalHeight >= height) {
         scale = 1 / pixelRatio;
     } else {
-        const clientServerRatioH = height > 0 ? containerHeight / height : 0;
-        const clientServerRatioW = width > 0 ? containerWidth / width : 0;
+        const useExactCssFit = ((hiDpi && Math.abs(pixelRatio - 1) >= 1e-4) || usedServerReported) &&
+            cssWidth > 0 && cssHeight > 0;
+        const fitWidth = useExactCssFit ? cssWidth : containerWidth;
+        const fitHeight = useExactCssFit ? cssHeight : containerHeight;
+        const clientServerRatioH = height > 0 ? fitHeight / height : 0;
+        const clientServerRatioW = width > 0 ? fitWidth / width : 0;
         scale = Math.min(clientServerRatioH, clientServerRatioW);
     }
 
@@ -349,6 +375,86 @@ export function computeScreenLayout({
         nativeEligible,
         smallDeviceAutoScale
     };
+}
+
+/**
+ * Resolve the server-confirmed width/height for the primary viewport.
+ * In single-screen mode that is `_fbWidth x _fbHeight`; in multi-monitor mode
+ * `_fbWidth x _fbHeight` holds the combined virtual desktop, so we match
+ * primary's rect in `_serverScreenRects` instead.
+ * @param {object} params
+ * @returns {{ width: number, height: number }}
+ */
+export function resolveConfirmedPrimaryScreenSize({
+    screens,
+    fbWidth = 0,
+    fbHeight = 0,
+    serverScreenRects = null,
+    primaryServerScreenId = null
+}) {
+    const vp = Array.isArray(screens) ? screens[0] : null;
+    if (!vp) {
+        return { width: 0, height: 0 };
+    }
+    if (screens.length <= 1 && (!Array.isArray(serverScreenRects) || serverScreenRects.length <= 1)) {
+        return { width: fbWidth, height: fbHeight };
+    }
+    if (vp.serverScreenRect && vp.serverScreenRect.width > 0 && vp.serverScreenRect.height > 0) {
+        return { width: vp.serverScreenRect.width, height: vp.serverScreenRect.height };
+    }
+    if (Array.isArray(serverScreenRects) && serverScreenRects.length > 0) {
+        let layoutAligned = serverScreenRects.length === screens.length;
+        if (layoutAligned) {
+            const usedOrigins = new Set();
+            for (let z = 0; z < screens.length; z++) {
+                const s = screens[z];
+                const idx = serverScreenRects.findIndex(
+                    (r, i) => !usedOrigins.has(i) && r && s && r.x === s.x && r.y === s.y
+                );
+                if (idx < 0) {
+                    layoutAligned = false;
+                    break;
+                }
+                usedOrigins.add(idx);
+            }
+        }
+        const hasOwnPrimaryId = typeof vp.serverScreenId === 'number';
+        const primaryId = hasOwnPrimaryId ? vp.serverScreenId : primaryServerScreenId;
+        let primaryRect = null;
+        if (!layoutAligned && hasOwnPrimaryId && typeof primaryId === 'number') {
+            const targetId = primaryId >>> 0;
+            const idMatches = serverScreenRects.filter(
+                r => r && typeof r.id === 'number' && (r.id >>> 0) === targetId
+            );
+            if (idMatches.length === 1) {
+                primaryRect = idMatches[0];
+            }
+        }
+        if (!primaryRect) {
+            primaryRect = serverScreenRects.find(
+                r => r && r.x === vp.x && r.y === vp.y
+            ) || null;
+        }
+        if (!primaryRect && typeof primaryId === 'number') {
+            const targetId = primaryId >>> 0;
+            const idMatches = serverScreenRects.filter(
+                r => r && typeof r.id === 'number' && (r.id >>> 0) === targetId
+            );
+            if (idMatches.length === 1) {
+                primaryRect = idMatches[0];
+            }
+        }
+        if (!primaryRect && serverScreenRects.length === 1 && serverScreenRects[0]) {
+            primaryRect = serverScreenRects[0];
+        }
+        if (primaryRect && primaryRect.width > 0 && primaryRect.height > 0) {
+            return { width: primaryRect.width, height: primaryRect.height };
+        }
+    }
+    if (vp.serverReportedWidth > 0 && vp.serverReportedHeight > 0) {
+        return { width: vp.serverReportedWidth, height: vp.serverReportedHeight };
+    }
+    return { width: 0, height: 0 };
 }
 
 /**
@@ -372,7 +478,7 @@ export function isNativeSurfaceActive({
     devicePixelWidth,
     devicePixelHeight
 }) {
-    if (!nativeEligible || !hasContainer || !hasTarget || screenCount !== 1 || clipViewport) {
+    if (!nativeEligible || !hasContainer || !hasTarget || !(screenCount > 0) || clipViewport) {
         return false;
     }
     if (!isOneToOneScale(scale, devicePixelRatio)) {
@@ -382,9 +488,7 @@ export function isNativeSurfaceActive({
         return false;
     }
     // Keep standard scaling during resize debounce until the server confirms the new framebuffer size.
-    const activeFbWidth = fbWidth > 0 ? fbWidth : serverWidth;
-    const activeFbHeight = fbHeight > 0 ? fbHeight : serverHeight;
-    if (activeFbWidth !== serverWidth || activeFbHeight !== serverHeight) {
+    if (!(fbWidth > 0) || !(fbHeight > 0) || fbWidth !== serverWidth || fbHeight !== serverHeight) {
         return false;
     }
     const padX = devicePixelWidth - serverWidth;
@@ -410,7 +514,8 @@ export function clampNativeCoordinate(coord, origin, extent) {
 
 /**
  * Clamp a CSS-pixel canvas offset so that dividing by scale lands inside
- * [0, serverExtent - 1] when a secondary display has native mod-2 alignment padding.
+ * [0, serverExtent - 1] when a display has native mod-2 alignment padding,
+ * while leaving far out-of-canvas cross-monitor drags untouched.
  * @param {number} offset
  * @param {number} scale
  * @param {number} serverExtent
@@ -420,10 +525,12 @@ export function clampNativeClientOffset(offset, scale, serverExtent) {
     if (!Number.isFinite(offset) || !Number.isFinite(scale) || scale <= 0 || serverExtent <= 0) {
         return offset;
     }
-    if (offset < 0) {
-        return 0;
+    const scaledPos = offset / scale;
+    if (scaledPos < 0) {
+        return scaledPos >= -(MAX_NATIVE_ALIGNMENT_PAD + 1) ? 0 : offset;
     }
-    if (offset / scale >= serverExtent) {
+    if (scaledPos >= serverExtent - 1e-9 &&
+        scaledPos <= serverExtent + MAX_NATIVE_ALIGNMENT_PAD + 1) {
         return (serverExtent - 0.5) * scale;
     }
     return offset;

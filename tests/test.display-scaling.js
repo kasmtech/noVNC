@@ -1,6 +1,7 @@
 const expect = chai.expect;
 
 import { encodings } from '../core/encodings.js';
+import KasmVideoDecoder from '../core/decoders/kasmvideo.js';
 import Display from '../core/display.js';
 import { Canvas2DRenderer } from '../core/renderers/Canvas2DRenderer.js';
 import { WebGLRenderer } from '../core/renderers/WebGLRenderer.js';
@@ -20,6 +21,7 @@ import {
     normalizePixelRatio,
     parsePositiveDimension,
     resolveImageRendering,
+    resolveConfirmedPrimaryScreenSize,
     resolveObservedDevicePixelSize,
     resolveWebGLTextureFilter,
     toEvenDimension
@@ -132,6 +134,8 @@ describe('Display fractional-DPR scaling helpers and integration', function () {
             expect(isOneToOneScale(1, 1.5)).to.equal(false);
             expect(isOneToOneScale(1, 2)).to.equal(false);
             expect(isOneToOneScale(1, 3)).to.equal(false);
+            // 1px vertical mismatch (e.g. 1404 -> 1403 under ChromeOS 110%) must NOT be treated as 1:1
+            expect(isOneToOneScale((1403 / 1404) / chromeOs110, chromeOs110)).to.equal(false);
         });
 
         it('should recognize both HiDPI 1:1 and unscaled integer DPRs (DPR 2 and 3 at scale 1) as crisp', function () {
@@ -234,7 +238,7 @@ describe('Display fractional-DPR scaling helpers and integration', function () {
                     hiDpi: true,
                     disableLimit: false,
                     disableScaling: false,
-                    streamMode: encodings.pseudoEncodingStreamingModeAVCHW,
+                    streamMode: encodings.pseudoEncodingStreamingModeAVC,
                     screenCount: 1
                 });
                 expect(layout.serverWidth).to.equal(c.physW);
@@ -284,7 +288,7 @@ describe('Display fractional-DPR scaling helpers and integration', function () {
             expect(1441 - layout.serverHeight).to.be.at.most(1);
         });
 
-        it('should disable native 1:1 mode for resize=scale/off, clipViewport, forced res, quality caps, and multi-monitor', function () {
+        it('should disable native 1:1 mode for resize=scale/off, clipViewport, forced res, and quality caps while keeping multi-monitor primary eligible', function () {
             const base = {
                 parentWidth: 2048,
                 parentHeight: 1152,
@@ -305,8 +309,47 @@ describe('Display fractional-DPR scaling helpers and integration', function () {
             expect(computeScreenLayout({ ...base, maxWidth: 1920, maxHeight: 1080 }).nativeEligible).to.equal(false);
             expect(computeScreenLayout({ ...base, resolutionQuality: 1 }).nativeEligible).to.equal(false);
             expect(computeScreenLayout({ ...base, resolutionQuality: 0 }).nativeEligible).to.equal(false);
-            expect(computeScreenLayout({ ...base, screenCount: 2 }).nativeEligible).to.equal(false);
             expect(computeScreenLayout({ ...base, hiDpi: false }).nativeEligible).to.equal(false);
+
+            const chromeOs110 = 2560 / 2327;
+            const multiMonitorPrimary = computeScreenLayout({
+                parentWidth: 2508 / chromeOs110,
+                parentHeight: 1404 / chromeOs110,
+                devicePixelWidth: 2508,
+                devicePixelHeight: 1404,
+                devicePixelObserverDpr: chromeOs110,
+                devicePixelRatio: chromeOs110,
+                resolutionQuality: 2,
+                hiDpi: true,
+                disableLimit: false,
+                disableScaling: false,
+                clipViewport: false,
+                streamMode: encodings.pseudoEncodingStreamingModeJpegWebp,
+                screenCount: 2
+            });
+            expect(multiMonitorPrimary.serverWidth).to.equal(2508);
+            expect(multiMonitorPrimary.serverHeight).to.equal(1404);
+            expect(multiMonitorPrimary.nativeEligible).to.equal(true);
+            expect(multiMonitorPrimary.scale * chromeOs110).to.be.closeTo(1, 1e-6);
+
+            // Clipped HiDPI under fractional DPR avoids floorEvenDimension CSS truncation
+            const clippedHiDpi = computeScreenLayout({
+                parentWidth: 2508 / chromeOs110,
+                parentHeight: 1404 / chromeOs110,
+                devicePixelWidth: 2508,
+                devicePixelHeight: 1404,
+                devicePixelObserverDpr: chromeOs110,
+                devicePixelRatio: chromeOs110,
+                resolutionQuality: 2,
+                hiDpi: true,
+                disableLimit: false,
+                disableScaling: false,
+                clipViewport: true,
+                streamMode: encodings.pseudoEncodingStreamingModeJpegWebp,
+                screenCount: 1
+            });
+            expect(clippedHiDpi.nativeEligible).to.equal(false);
+            expect(clippedHiDpi.scale * chromeOs110).to.be.closeTo(1, 1e-6);
 
             for (const intDpr of [2, 3]) {
                 const unscaledBase = {
@@ -385,7 +428,7 @@ describe('Display fractional-DPR scaling helpers and integration', function () {
 
         it('should deactivate when leaving native mode or during resize debounce mismatch', function () {
             expect(isNativeSurfaceActive({ ...base, nativeEligible: false })).to.equal(false);
-            expect(isNativeSurfaceActive({ ...base, screenCount: 2 })).to.equal(false);
+            expect(isNativeSurfaceActive({ ...base, screenCount: 2 })).to.equal(true);
             expect(isNativeSurfaceActive({ ...base, clipViewport: true })).to.equal(false);
             expect(isNativeSurfaceActive({
                 ...base,
@@ -406,25 +449,77 @@ describe('Display fractional-DPR scaling helpers and integration', function () {
             expect(clampNativeCoordinate(2559, 0, 2560)).to.equal(2559);
             expect(clampNativeCoordinate(-5, 0, 2560)).to.equal(0);
         });
+
+        it('resolveConfirmedPrimaryScreenSize should resolve primary screen rect in multi-monitor mode even when RandR order is swapped', function () {
+            expect(resolveConfirmedPrimaryScreenSize({
+                screens: [{ x: 0, y: 0, serverWidth: 2508, serverHeight: 1404 }],
+                fbWidth: 2508,
+                fbHeight: 1404
+            })).to.deep.equal({ width: 2508, height: 1404 });
+
+            expect(resolveConfirmedPrimaryScreenSize({
+                screens: [
+                    { x: 0, y: 0, serverScreenId: 2, serverWidth: 2508, serverHeight: 1404 },
+                    { x: 2508, y: 0, serverScreenId: 1, serverWidth: 2512, serverHeight: 1408 }
+                ],
+                fbWidth: 5020,
+                fbHeight: 1408,
+                serverScreenRects: [
+                    { id: 1, x: 2508, y: 0, width: 2512, height: 1408 },
+                    { id: 2, x: 0, y: 0, width: 2508, height: 1404 }
+                ]
+            })).to.deep.equal({ width: 2508, height: 1404 });
+
+            expect(resolveConfirmedPrimaryScreenSize({
+                screens: [
+                    { x: 0, y: 0, serverWidth: 2508, serverHeight: 1404 },
+                    { x: 2508, y: 0, serverWidth: 2512, serverHeight: 1408 }
+                ],
+                fbWidth: 5020,
+                fbHeight: 1408,
+                serverScreenRects: [
+                    { x: 2508, y: 0, width: 2512, height: 1408 },
+                    { x: 0, y: 0, width: 2508, height: 1404 }
+                ]
+            })).to.deep.equal({ width: 2508, height: 1404 });
+        });
     });
 
     describe('Renderer, Display, WebRTC, and RFB integration', function () {
-        let origDprDescriptor;
-        let origRaf;
-        let origResizeObserver;
-        let origMatchMedia;
+        let savedWindowProps;
 
         const expectedCrisp = (typeof navigator !== 'undefined' &&
             navigator.userAgent.toLowerCase().indexOf('firefox') > -1)
             ? 'crisp-edges'
             : 'pixelated';
 
-        function setWindowDpr(value) {
-            Object.defineProperty(window, 'devicePixelRatio', {
+        function saveProp(obj, prop) {
+            return {
+                obj,
+                prop,
+                hadOwn: Object.prototype.hasOwnProperty.call(obj, prop),
+                desc: Object.getOwnPropertyDescriptor(obj, prop)
+            };
+        }
+
+        function setMockProp(obj, prop, value) {
+            Object.defineProperty(obj, prop, {
                 value,
                 configurable: true,
                 writable: true
             });
+        }
+
+        function restoreProp(saved) {
+            if (saved.hadOwn && saved.desc) {
+                Object.defineProperty(saved.obj, saved.prop, saved.desc);
+            } else {
+                delete saved.obj[saved.prop];
+            }
+        }
+
+        function setWindowDpr(value) {
+            setMockProp(window, 'devicePixelRatio', value);
         }
 
         function makeMockCanvas(width = 0, height = 0) {
@@ -455,22 +550,23 @@ describe('Display fractional-DPR scaling helpers and integration', function () {
         }
 
         beforeEach(function () {
-            origDprDescriptor = Object.getOwnPropertyDescriptor(window, 'devicePixelRatio');
-            origRaf = window.requestAnimationFrame;
-            origResizeObserver = window.ResizeObserver;
-            origMatchMedia = window.matchMedia;
-            window.requestAnimationFrame = () => 0;
+            const rootGlobal = typeof global !== 'undefined' ? global : window;
+            savedWindowProps = [
+                saveProp(window, 'devicePixelRatio'),
+                saveProp(window, 'requestAnimationFrame'),
+                saveProp(window, 'ResizeObserver'),
+                saveProp(window, 'matchMedia')
+            ];
+            if (rootGlobal !== window) {
+                savedWindowProps.push(saveProp(rootGlobal, 'ResizeObserver'));
+            }
+            setMockProp(window, 'requestAnimationFrame', () => 0);
         });
 
         afterEach(function () {
-            if (origDprDescriptor) {
-                Object.defineProperty(window, 'devicePixelRatio', origDprDescriptor);
-            } else {
-                delete window.devicePixelRatio;
+            for (let i = savedWindowProps.length - 1; i >= 0; i--) {
+                restoreProp(savedWindowProps[i]);
             }
-            window.requestAnimationFrame = origRaf;
-            window.ResizeObserver = origResizeObserver;
-            window.matchMedia = origMatchMedia;
         });
 
         it('Canvas2DRenderer should set pixelated on HiDPI 1:1, reset _prevDrawStyle on unbuffered resize, and redraw overlay', function () {
@@ -711,21 +807,41 @@ describe('Display fractional-DPR scaling helpers and integration', function () {
             displayStub._devicePixelObserverDpr = dpr;
             setWindowDpr(dpr);
 
-            // Multi-monitor (!clipViewport && screens.length === 2): target must stay vp.serverWidth (2560), NOT combined _fbWidth (4480)
-            displayStub._fbWidth = 4480;
+            // Multi-monitor (!clipViewport && screens.length === 2): primary keeps native 1:1 pw x ph (never combined _fbWidth)
+            // even when RandR screenRects list the secondary display first
+            displayStub._fbWidth = 5072;
             displayStub._fbHeight = 1440;
-            displayStub._screens.push({ x: 2560, y: 0, serverWidth: 1920, serverHeight: 1080 });
+            displayStub._screens[0].x = 0;
+            displayStub._screens[0].y = 0;
+            displayStub._screens.push({ x: 2560, y: 0, serverWidth: 2512, serverHeight: 1408 });
+            displayStub._serverScreenRects = [
+                { id: 1, x: 2560, y: 0, width: 2512, height: 1408 },
+                { id: 2, x: 0, y: 0, width: 2560, height: 1440 }
+            ];
+            displayStub._rescale(1 / dpr);
+            expect(displayStub._nativeSurfaceActive).to.equal(true);
+            expect(target.width).to.equal(2561);
+            expect(target.height).to.equal(1440);
+            expect(target.style.width).to.equal('100%');
+            expect(target.style.height).to.equal('100%');
+
+            // During multi-monitor resize debounce before server confirmation, stay in standard vp.serverWidth (never combined _fbWidth)
+            displayStub._screens[0].serverWidth = 2508;
+            displayStub._screens[0].serverHeight = 1404;
+            displayStub._devicePixelWidth = 2508;
+            displayStub._devicePixelHeight = 1404;
             displayStub._rescale(1 / dpr);
             expect(displayStub._nativeSurfaceActive).to.equal(false);
-            expect(target.width).to.equal(2560);
-            expect(target.height).to.equal(1440);
+            expect(target.width).to.equal(2508);
+            expect(target.height).to.equal(1404);
         });
 
         it('Display._initDevicePixelObserver should record DPR, fall back when box option throws, and ignore FakeResizeObserver empty fire()', function () {
             setWindowDpr(1.25);
             let observedOptions = null;
             let observerInstance = null;
-            window.ResizeObserver = class {
+            const rootGlobal = typeof global !== 'undefined' ? global : window;
+            const MockResizeObserver = class {
                 constructor(cb) {
                     this.cb = cb;
                     observerInstance = this;
@@ -740,6 +856,10 @@ describe('Display fractional-DPR scaling helpers and integration', function () {
                     observedOptions = 'disconnected';
                 }
             };
+            setMockProp(window, 'ResizeObserver', MockResizeObserver);
+            if (rootGlobal !== window) {
+                setMockProp(rootGlobal, 'ResizeObserver', MockResizeObserver);
+            }
 
             let windowResizeCalls = 0;
             const displayStub = {
@@ -799,7 +919,7 @@ describe('Display fractional-DPR scaling helpers and integration', function () {
         it('RFB DPR watcher should re-subscribe on matchMedia change, trigger _windowResize, and clean up on unwatch', function () {
             setWindowDpr(1.0);
             const listeners = [];
-            window.matchMedia = (query) => {
+            setMockProp(window, 'matchMedia', (query) => {
                 const record = { query, listener: null, removed: false };
                 listeners.push(record);
                 return {
@@ -812,7 +932,7 @@ describe('Display fractional-DPR scaling helpers and integration', function () {
                         }
                     }
                 };
-            };
+            });
 
             let resizeTriggered = 0;
             const rfbStub = {
@@ -851,10 +971,10 @@ describe('Display fractional-DPR scaling helpers and integration', function () {
         });
 
         it('Secondary display native padding clamp keeps edge clicks on the secondary screen while preserving cross-window drags', function () {
-            const origInnerWidth = window.innerWidth;
-            const origInnerHeight = window.innerHeight;
-            window.innerWidth = 1708;
-            window.innerHeight = 961;
+            const savedInnerW = saveProp(window, 'innerWidth');
+            const savedInnerH = saveProp(window, 'innerHeight');
+            setMockProp(window, 'innerWidth', 1708);
+            setMockProp(window, 'innerHeight', 961);
             try {
                 for (const dpr of [2560 / 2327, 1.25, 1.5, 1.75]) {
                     const scale = 1 / dpr;
@@ -893,9 +1013,689 @@ describe('Display fractional-DPR scaling helpers and integration', function () {
                 expect(dragRight.x).to.equal(1800);
                 const dragLeft = secondaryRfbStub._clampSecondaryPointer(-50, 500, -50, 500);
                 expect(dragLeft.x).to.equal(-50);
+
+                // IEEE-754 tricky fractional DPR (ChromeOS 120% = 2560/2133) with secondary at x=2560 must never overflow into 4480
+                const dpr120 = 2560 / 2133;
+                const scale120 = 1 / dpr120;
+                const sec120Stub = {
+                    _screens: [
+                        { x: 0, y: 0, serverWidth: 2560, serverHeight: 1440, scale: scale120 },
+                        { x: 2560, y: 0, serverWidth: 1920, serverHeight: 1080, scale: scale120 }
+                    ],
+                    getServerRelativeCoordinates: Display.prototype.getServerRelativeCoordinates
+                };
+                const clamped120X = clampNativeClientOffset(1920 * scale120, scale120, 1920);
+                expect(sec120Stub.getServerRelativeCoordinates(1, clamped120X, 100)[0]).to.equal(4479);
+
+                // Multi-monitor Primary in native 1:1 mode clamps 1px padding clicks on Primary while allowing cross-window drags in all 4 directions
+                const primaryMultiDisplay = {
+                    _scale: 1 / 1.5,
+                    scale: 1 / 1.5,
+                    _nativeSurfaceActive: true,
+                    _screens: [
+                        { x: 1920, y: 1080, serverWidth: 2508, serverHeight: 1404, scale: 1 / 1.5 },
+                        { x: 0, y: 1080, serverWidth: 1920, serverHeight: 1080, scale: 1 / 1.5 }
+                    ],
+                    get screens() { return this._screens; },
+                    absX: Display.prototype.absX,
+                    absY: Display.prototype.absY
+                };
+                const primaryRfbStub = {
+                    _isPrimaryDisplay: true,
+                    _display: primaryMultiDisplay,
+                    _clampSecondaryPointer: RFB.prototype._clampSecondaryPointer
+                };
+                const padClick = primaryRfbStub._clampSecondaryPointer(2508 / 1.5, 1404 / 1.5, 1672, 936);
+                expect(primaryMultiDisplay.absX(padClick.x)).to.equal(1920 + 2507);
+                expect(primaryMultiDisplay.absY(padClick.y)).to.equal(1080 + 1403);
+
+                const crossLeft = primaryRfbStub._clampSecondaryPointer(-100 / 1.5, 500 / 1.5, -67, 333);
+                expect(primaryMultiDisplay.absX(crossLeft.x)).to.equal(1820);
+                const crossRight = primaryRfbStub._clampSecondaryPointer(2600 / 1.5, 500 / 1.5, 1733, 333);
+                expect(primaryMultiDisplay.absX(crossRight.x)).to.equal(1920 + 2600);
+                const crossTop = primaryRfbStub._clampSecondaryPointer(500 / 1.5, -100 / 1.5, 333, -67);
+                expect(primaryMultiDisplay.absY(crossTop.y)).to.equal(980);
+                const crossBottom = primaryRfbStub._clampSecondaryPointer(500 / 1.5, 1500 / 1.5, 333, 1000);
+                expect(primaryMultiDisplay.absY(crossBottom.y)).to.equal(1080 + 1500);
             } finally {
-                window.innerWidth = origInnerWidth;
-                window.innerHeight = origInnerHeight;
+                restoreProp(savedInnerH);
+                restoreProp(savedInnerW);
+            }
+        });
+
+        it('Display and KasmVideoDecoder should route video frames by screen bounds when wire screenId mismatches or swaps', function () {
+            const pushed = [];
+            const relayed = [];
+            let closedStale = false;
+            const displayStub = {
+                _screens: [
+                    { x: 0, y: 0, serverWidth: 2508, serverHeight: 1404, serverReportedWidth: 2508, serverReportedHeight: 1404, x2: 2508, y2: 1404 },
+                    {
+                        x: 2508, y: 0, serverWidth: 2512, serverHeight: 1408, serverReportedWidth: 2512, serverReportedHeight: 1408, x2: 5020, y2: 1408,
+                        encodedFramePort: { postMessage(msg) { relayed.push(msg); } }
+                    }
+                ],
+                _screenExtentWidth: Display.prototype._screenExtentWidth,
+                _screenExtentHeight: Display.prototype._screenExtentHeight,
+                _rectScreenOverlapArea: Display.prototype._rectScreenOverlapArea,
+                _resolveVideoScreenIndex: Display.prototype._resolveVideoScreenIndex,
+                _processRectScreens: Display.prototype._processRectScreens,
+                enqueueVideoFrameRect: Display.prototype.enqueueVideoFrameRect,
+                videoFrameRect: Display.prototype.videoFrameRect,
+                _asyncRenderQPush(rect) { pushed.push(rect); }
+            };
+
+            // Exact, swapped, and macroblock-aligned (2512px overlapping secondary by 4px) geometry resolution
+            expect(displayStub._resolveVideoScreenIndex(0, 2508, 0, 2512, 1408)).to.equal(1);
+            expect(displayStub._resolveVideoScreenIndex(1, 0, 0, 2508, 1404)).to.equal(0);
+            expect(displayStub._resolveVideoScreenIndex(1, 0, 0, 2512, 1408)).to.equal(0);
+            expect(displayStub._resolveVideoScreenIndex(0, 0, 0, 2508, 1404)).to.equal(0);
+            expect(displayStub._resolveVideoScreenIndex(1, 2508, 0, 2512, 1408)).to.equal(1);
+
+            const rootGlobal = typeof global !== 'undefined' ? global : window;
+            const savedVideoDecoder = saveProp(rootGlobal, 'VideoDecoder');
+            const savedEncodedChunk = saveProp(rootGlobal, 'EncodedVideoChunk');
+            const decodedChunks = [];
+            let refreshRequests = 0;
+            setMockProp(rootGlobal, 'EncodedVideoChunk', class MockEncodedVideoChunk {
+                constructor(init) { Object.assign(this, init); }
+            });
+            setMockProp(rootGlobal, 'VideoDecoder', class MockVideoDecoder {
+                constructor() { this.state = 'unconfigured'; }
+                configure() { this.state = 'configured'; }
+                decode(chunk) { decodedChunks.push(chunk); }
+                close() { this.state = 'closed'; }
+            });
+            try {
+                const rfbStub = {
+                    gop: 30,
+                    streamMode: encodings.pseudoEncodingStreamingModeAVC,
+                    _requestFullRefresh() { refreshRequests++; },
+                    dispatchEvent() {}
+                };
+                const kv = new KasmVideoDecoder(rfbStub, displayStub);
+                kv._decoders.set(1, { decoder: { state: 'configured', close() { closedStale = true; } } });
+                kv._timestampMap.set(999, { screenId: 1, frameId: 41, x: 2508, y: 0, width: 2512, height: 1408 });
+                const payload = new Uint8Array([0, 0, 0, 1, 0x65]);
+                kv._readData = () => [1, encodings.pseudoEncodingStreamingModeAVC, payload];
+
+                // Secondary rect sent with wire screenId=0 must drain frameId 41 placeholder AND relay frameId 42 to screen 1
+                expect(kv._processVideoFrameRect(0, 1, 2508, 0, 2512, 1408, null, displayStub, 24, 42)).to.equal(true);
+                expect(closedStale).to.equal(true);
+                expect(kv._decoders.has(1)).to.equal(false);
+                expect(kv._timestampMap.has(999)).to.equal(false);
+                expect(relayed.length).to.equal(1);
+                expect(relayed[0].x).to.equal(0);
+                expect(relayed[0].y).to.equal(0);
+                expect(pushed.length).to.equal(2);
+                expect(pushed[0]['frame_id']).to.equal(41);
+                expect(pushed[0].screenLocations).to.deep.equal([]);
+                expect(pushed[1]['frame_id']).to.equal(42);
+                expect(pushed[1].screenLocations).to.deep.equal([{ x: 0, y: 0, screenIndex: 1 }]);
+
+                // Primary rect sent with swapped wire screenId=1 must decode locally on primary decoder 0 (never relayed)
+                expect(kv._processVideoFrameRect(1, 1, 0, 0, 2508, 1404, null, displayStub, 24, 43)).to.equal(true);
+                expect(relayed.length).to.equal(1);
+                expect(kv._decoders.has(0)).to.equal(true);
+                expect(decodedChunks.length).to.equal(1);
+                expect(kv._timestampMap.get(1).screenId).to.equal(0);
+
+                // Non-keyframe dimension change on primary must NOT reconfigure+decode delta; enqueues placeholder and requests keyframe
+                kv._readData = () => [0, encodings.pseudoEncodingStreamingModeAVC, payload];
+                expect(kv._processVideoFrameRect(0, 1, 0, 0, 1920, 1080, null, displayStub, 24, 435)).to.equal(true);
+                expect(decodedChunks.length).to.equal(1);
+                expect(refreshRequests).to.equal(1);
+                expect(pushed.length).to.equal(3);
+                expect(pushed[2]['frame_id']).to.equal(435);
+                expect(pushed[2].frame).to.equal(null);
+
+                // During applyScreenPlan reposition debounce before server confirms, serverScreenRect keeps routing & localX accurate
+                displayStub._screens[0].serverScreenRect = { id: 0, x: 0, y: 0, width: 2508, height: 1404 };
+                displayStub._screens[1].serverScreenRect = { id: 1, x: 2508, y: 0, width: 2512, height: 1408 };
+                displayStub._screens[0].x = 2512;
+                displayStub._screens[1].x = 0;
+                expect(kv._processVideoFrameRect(1, 1, 2508, 0, 2512, 1408, null, displayStub, 24, 436)).to.equal(true);
+                expect(relayed.length).to.equal(2);
+                expect(relayed[1].x).to.equal(0);
+                expect(decodedChunks.length).to.equal(1);
+
+                // Direct videoFrameRect with swapped screenId=0 for secondary rect routes to screenIndex 1
+                const fakeFrame = { displayWidth: 2512, displayHeight: 1408, codedWidth: 2512, codedHeight: 1408, close() {} };
+                displayStub.videoFrameRect(0, fakeFrame, 44, 2508, 0, 2512, 1408);
+                expect(pushed.length).to.equal(5);
+                expect(pushed[4].screenLocations).to.deep.equal([{ x: 0, y: 0, screenIndex: 1 }]);
+
+                // Zero-sized VideoFrame closes frame AND enqueues placeholder so rect_cnt never stalls
+                let closedZero = false;
+                const zeroFrame = { displayWidth: 0, displayHeight: 0, codedWidth: 0, codedHeight: 0, close() { closedZero = true; } };
+                expect(displayStub.videoFrameRect(0, zeroFrame, 445, 0, 0, 2508, 1404)).to.equal(false);
+                expect(closedZero).to.equal(true);
+                expect(pushed.length).to.equal(6);
+                expect(pushed[5]['frame_id']).to.equal(445);
+
+                // After secondary screen removal, stale secondary frames at x=2508 must NOT poison primary decoder 0
+                displayStub._screens.pop();
+                kv._readData = () => [1, encodings.pseudoEncodingStreamingModeAVC, payload];
+                expect(displayStub._resolveVideoScreenIndex(0, 2508, 0, 2512, 1408)).to.equal(-1);
+                expect(kv._processVideoFrameRect(0, 1, 2508, 0, 2512, 1408, null, displayStub, 24, 45)).to.equal(true);
+                expect(decodedChunks.length).to.equal(1);
+                expect(kv._decoders.get(0).width).to.equal(2508);
+                expect(pushed.length).to.equal(7);
+                expect(pushed[6].frame).to.equal(null);
+                expect(pushed[6].screenLocations).to.deep.equal([]);
+                // Zero-sized serverScreenRect falls back to screen.x / screen.y for localX / localY
+                displayStub._screens = [
+                    { x: 0, y: 0, serverWidth: 2508, serverHeight: 1404, serverScreenRect: { id: 0, x: 0, y: 0, width: 2508, height: 1404 } },
+                    {
+                        x: 2508, y: 0, serverWidth: 2512, serverHeight: 1408,
+                        serverScreenRect: { id: 1, x: 0, y: 0, width: 0, height: 0 },
+                        encodedFramePort: { postMessage(msg) { relayed.push(msg); } }
+                    }
+                ];
+                expect(kv._processVideoFrameRect(1, 1, 2508, 0, 2512, 1408, null, displayStub, 24, 46)).to.equal(true);
+                expect(relayed[relayed.length - 1].x).to.equal(0);
+            } finally {
+                restoreProp(savedEncodedChunk);
+                restoreProp(savedVideoDecoder);
+            }
+        });
+
+        it('Display.applyServerScreenRects should keep primary native 1:1, WebRTC serverScreenRect, and two-step resizes accurate under swapped RandR order', function () {
+            const dpr = 2560 / 2327;
+            setWindowDpr(dpr);
+
+            const displayStub = {
+                _container: {
+                    getBoundingClientRect: () => ({ width: 2509 / dpr, height: 1405 / dpr })
+                },
+                _target: { parentNode: null },
+                _devicePixelWidth: 2509,
+                _devicePixelHeight: 1405,
+                _devicePixelObserverDpr: dpr,
+                _clipViewport: false,
+                _nativeSurfaceEligible: true,
+                _serverScreenRects: [],
+                _lastServerScreenCount: 0,
+                _renderer: { antiAliasing: 0 },
+                _screens: [
+                    {
+                        screenID: 's0', screenIndex: 0, x: 0, y: 0, serverWidth: 2300, serverHeight: 1300,
+                        serverReportedWidth: 2300, serverReportedHeight: 1300, x2: 2300, y2: 1300
+                    },
+                    {
+                        screenID: 's1', screenIndex: 1, x: 2508, y: 0, serverWidth: 2512, serverHeight: 1408,
+                        serverReportedWidth: 0, serverReportedHeight: 0, x2: 5020, y2: 1408
+                    }
+                ],
+                _screenExtentWidth: Display.prototype._screenExtentWidth,
+                _screenExtentHeight: Display.prototype._screenExtentHeight,
+                _rectScreenOverlapArea: Display.prototype._rectScreenOverlapArea,
+                applyServerResolution: Display.prototype.applyServerResolution,
+                applyServerScreenRects: Display.prototype.applyServerScreenRects,
+                serverScreenRect: Display.prototype.serverScreenRect,
+                snapshotScreens: Display.prototype.snapshotScreens,
+                restoreScreens: Display.prototype.restoreScreens,
+                getScreenSize: Display.prototype.getScreenSize
+            };
+
+            // Xvnc reports secondary (VNC-0, id=1) at RandR index 0 and primary (VNC-1, id=0) at RandR index 1 after a two-step resize (2300x1300 -> 2508x1404)
+            displayStub.applyServerScreenRects([
+                { id: 1, x: 2508, y: 0, width: 2512, height: 1408 },
+                { id: 0, x: 0, y: 0, width: 2508, height: 1404 }
+            ]);
+
+            expect(displayStub._screens[0].serverScreenId).to.equal(0);
+            expect(displayStub._screens[0].serverReportedWidth).to.equal(2508);
+            expect(displayStub._screens[0].serverReportedHeight).to.equal(1404);
+            expect(displayStub.serverScreenRect(0)).to.deep.equal({ id: 0, x: 0, y: 0, width: 2508, height: 1404 });
+            expect(displayStub.serverScreenRect(1)).to.deep.equal({ id: 1, x: 2508, y: 0, width: 2512, height: 1408 });
+
+            const size = displayStub.getScreenSize(
+                2, null, null, true, false, false, encodings.pseudoEncodingStreamingModeAVC, false
+            );
+            expect(displayStub._nativeSurfaceEligible).to.equal(true);
+            expect(displayStub._screens[0].serverWidth).to.equal(2508);
+            expect(displayStub._screens[0].serverHeight).to.equal(1404);
+            expect(size.serverWidth).to.equal(5020);
+            expect(size.serverHeight).to.equal(1408);
+
+            // snapshotScreens / restoreScreens preserves _nativeSurfaceEligible
+            const snap = displayStub.snapshotScreens();
+            displayStub._nativeSurfaceEligible = false;
+            displayStub.restoreScreens(snap);
+            expect(displayStub._nativeSurfaceEligible).to.equal(true);
+
+            // Stale 2-screen ExtendedDesktopSize after closing left secondary (id=1 at x=0, primary id=0 at x=1920) still maps primary by id=0
+            displayStub._screens[0].x = 1920;
+            displayStub._screens[1].x = 0;
+            displayStub.applyServerScreenRects([
+                { id: 1, x: 0, y: 0, width: 1920, height: 1080 },
+                { id: 0, x: 1920, y: 0, width: 2508, height: 1404 }
+            ]);
+            displayStub._screens.pop();
+            displayStub._screens[0].x = 0;
+            displayStub.applyServerScreenRects([
+                { id: 1, x: 0, y: 0, width: 1920, height: 1080 },
+                { id: 0, x: 1920, y: 0, width: 2508, height: 1404 }
+            ]);
+            expect(displayStub._screens[0].serverReportedWidth).to.equal(2508);
+            expect(displayStub._screens[0].serverReportedHeight).to.equal(1404);
+
+            // Collapsed id=0 on both screens in swapped RandR order must still match by geometry (never misbind primary to secondary)
+            displayStub._screens = [
+                {
+                    screenID: 's0', screenIndex: 0, x: 0, y: 0, serverWidth: 2508, serverHeight: 1404,
+                    serverReportedWidth: 0, serverReportedHeight: 0, serverScreenId: 0, x2: 2508, y2: 1404
+                },
+                {
+                    screenID: 's1', screenIndex: 1, x: 2508, y: 0, serverWidth: 2512, serverHeight: 1408,
+                    serverReportedWidth: 0, serverReportedHeight: 0, x2: 5020, y2: 1408
+                }
+            ];
+            displayStub._lastServerScreenCount = 2;
+            displayStub.applyServerScreenRects([
+                { id: 0, x: 2508, y: 0, width: 2512, height: 1408 },
+                { id: 0, x: 0, y: 0, width: 2508, height: 1404 }
+            ]);
+            expect(displayStub.serverScreenRect(0)).to.deep.equal({ id: 0, x: 0, y: 0, width: 2508, height: 1404 });
+            expect(displayStub.serverScreenRect(1)).to.deep.equal({ id: 0, x: 2508, y: 0, width: 2512, height: 1408 });
+            expect(resolveConfirmedPrimaryScreenSize({
+                screens: displayStub._screens,
+                fbWidth: 5020,
+                fbHeight: 1408,
+                serverScreenRects: displayStub._serverScreenRects
+            })).to.deep.equal({ width: 2508, height: 1404 });
+
+            // 1 -> 2 transition where single-screen had id=0 and multi-screen reassigns id=0 to secondary at x=2508
+            displayStub._screens = [
+                {
+                    screenID: 's0', screenIndex: 0, x: 0, y: 0, serverWidth: 2508, serverHeight: 1404,
+                    serverReportedWidth: 0, serverReportedHeight: 0, x2: 2508, y2: 1404
+                }
+            ];
+            displayStub._lastServerScreenCount = 0;
+            displayStub.applyServerScreenRects([{ id: 0, x: 0, y: 0, width: 2508, height: 1404 }]);
+            displayStub._screens.push({
+                screenID: 's1', screenIndex: 1, x: 2508, y: 0, serverWidth: 2512, serverHeight: 1408,
+                serverReportedWidth: 0, serverReportedHeight: 0, x2: 5020, y2: 1408
+            });
+            displayStub.applyServerScreenRects([
+                { id: 0, x: 2508, y: 0, width: 2512, height: 1408 },
+                { id: 1, x: 0, y: 0, width: 2508, height: 1404 }
+            ]);
+            expect(displayStub._screens[0].serverReportedWidth).to.equal(2508);
+            expect(displayStub._screens[0].serverScreenId).to.equal(1);
+            expect(displayStub._screens[1].serverReportedWidth).to.equal(2512);
+            expect(displayStub._screens[1].serverScreenId).to.equal(0);
+
+            // Follow-up SetDesktopSize where server reassigns id=0@0 and id=1@2508 must match aligned geometry (Repro A)
+            displayStub.applyServerScreenRects([
+                { id: 0, x: 0, y: 0, width: 2508, height: 1404 },
+                { id: 1, x: 2508, y: 0, width: 2512, height: 1408 }
+            ]);
+            expect(displayStub._screens[0].serverScreenId).to.equal(0);
+            expect(displayStub._screens[0].serverReportedWidth).to.equal(2508);
+            expect(displayStub._screens[1].serverScreenId).to.equal(1);
+            expect(displayStub._screens[1].serverReportedWidth).to.equal(2512);
+
+            // 4 monitors -> remove s1 -> in-flight 4-screen ExtendedDesktopSize -> 3-screen reply must not swap s2 and s3 (Repro B)
+            displayStub._screens = [
+                { screenID: 's0', screenIndex: 0, x: 0, y: 0, serverWidth: 2508, serverHeight: 1404, serverReportedWidth: 2508, serverReportedHeight: 1404, serverScreenId: 0, x2: 2508, y2: 1404 },
+                { screenID: 's2', screenIndex: 1, x: 4428, y: 0, serverWidth: 1600, serverHeight: 900, serverReportedWidth: 1600, serverReportedHeight: 900, x2: 6028, y2: 900 },
+                { screenID: 's3', screenIndex: 2, x: 6028, y: 0, serverWidth: 1280, serverHeight: 720, serverReportedWidth: 1280, serverReportedHeight: 720, x2: 7308, y2: 720 }
+            ];
+            displayStub._lastServerScreenCount = 4;
+            displayStub.applyServerScreenRects([
+                { id: 0, x: 0, y: 0, width: 2508, height: 1404 },
+                { id: 1, x: 2508, y: 0, width: 1920, height: 1080 },
+                { id: 2, x: 4428, y: 0, width: 1600, height: 900 },
+                { id: 3, x: 6028, y: 0, width: 1280, height: 720 }
+            ]);
+            displayStub.applyServerScreenRects([
+                { id: 0, x: 0, y: 0, width: 2508, height: 1404 },
+                { id: 1, x: 4428, y: 0, width: 1600, height: 900 },
+                { id: 2, x: 6028, y: 0, width: 1280, height: 720 }
+            ]);
+            expect(displayStub._screens[1].serverReportedWidth).to.equal(1600);
+            expect(displayStub._screens[1].serverScreenId).to.equal(1);
+            expect(displayStub._screens[2].serverReportedWidth).to.equal(1280);
+            expect(displayStub._screens[2].serverScreenId).to.equal(2);
+
+            // resolveConfirmedPrimaryScreenSize with raw rects & stale single-screen primaryServerScreenId=0 (Repro C)
+            expect(resolveConfirmedPrimaryScreenSize({
+                screens: [
+                    { x: 0, y: 0, serverWidth: 2508, serverHeight: 1404 },
+                    { x: 2508, y: 0, serverWidth: 2512, serverHeight: 1408 }
+                ],
+                fbWidth: 5020,
+                fbHeight: 1408,
+                primaryServerScreenId: 0,
+                serverScreenRects: [
+                    { id: 0, x: 2508, y: 0, width: 2512, height: 1408 },
+                    { id: 1, x: 0, y: 0, width: 2508, height: 1404 }
+                ]
+            })).to.deep.equal({ width: 2508, height: 1404 });
+
+            // Swapping monitor positions after reversed RandR IDs (both 1920x1080+1920x1200 and identical 1920x1080+1920x1080)
+            for (const secH of [1200, 1080]) {
+                displayStub._screens = [
+                    { screenID: 's0', screenIndex: 0, x: 0, y: 0, serverWidth: 1920, serverHeight: 1080, serverReportedWidth: 1920, serverReportedHeight: 1080, x2: 1920, y2: 1080 },
+                    { screenID: 's1', screenIndex: 1, x: 1920, y: 0, serverWidth: 1920, serverHeight: secH, serverReportedWidth: 1920, serverReportedHeight: secH, x2: 3840, y2: secH }
+                ];
+                displayStub._lastServerScreenCount = 0;
+                displayStub.applyServerScreenRects([
+                    { id: 0, x: 1920, y: 0, width: 1920, height: secH },
+                    { id: 1, x: 0, y: 0, width: 1920, height: 1080 }
+                ], true);
+                expect(displayStub._screens[0].serverScreenId).to.equal(1);
+                expect(displayStub._screens[1].serverScreenId).to.equal(0);
+
+                // User swaps s0 -> x=1920 and s1 -> x=0; server confirms SetDesktopSize (clientConfirmed = true)
+                displayStub._screens[0].x = 1920;
+                displayStub._screens[1].x = 0;
+                displayStub.applyServerScreenRects([
+                    { id: 0, x: 1920, y: 0, width: 1920, height: 1080 },
+                    { id: 1, x: 0, y: 0, width: 1920, height: secH }
+                ], secH === 1080); // 1920x1200 succeeds even without clientConfirmed; 1920x1080 uses clientConfirmed
+                expect(displayStub._screens[0].serverScreenId).to.equal(0);
+                expect(displayStub._screens[0].serverReportedHeight).to.equal(1080);
+                expect(displayStub.serverScreenRect(0)).to.deep.equal({ id: 0, x: 1920, y: 0, width: 1920, height: 1080 });
+                expect(displayStub.serverScreenRect(1)).to.deep.equal({ id: 1, x: 0, y: 0, width: 1920, height: secH });
+            }
+
+            // 3-monitor partial swap (s0 <-> s1 while s2 stays at x=3840): unconfirmed/rejected pre-swap ExtendedDesktopSize keeps s0 bound to 1920x1080
+            displayStub._screens = [
+                { screenID: 's0', screenIndex: 0, x: 0, y: 0, serverWidth: 1920, serverHeight: 1080, serverReportedWidth: 1920, serverReportedHeight: 1080, x2: 1920, y2: 1080 },
+                { screenID: 's1', screenIndex: 1, x: 1920, y: 0, serverWidth: 1920, serverHeight: 1200, serverReportedWidth: 1920, serverReportedHeight: 1200, x2: 3840, y2: 1200 },
+                { screenID: 's2', screenIndex: 2, x: 3840, y: 0, serverWidth: 1600, serverHeight: 900, serverReportedWidth: 1600, serverReportedHeight: 900, x2: 5440, y2: 900 }
+            ];
+            displayStub._lastServerScreenCount = 0;
+            const prePartialSwapRects = [
+                { id: 0, x: 0, y: 0, width: 1920, height: 1080 },
+                { id: 1, x: 1920, y: 0, width: 1920, height: 1200 },
+                { id: 2, x: 3840, y: 0, width: 1600, height: 900 }
+            ];
+            displayStub.applyServerScreenRects(prePartialSwapRects, true);
+            displayStub._screens[0].x = 1920;
+            displayStub._screens[1].x = 0;
+            displayStub.applyServerScreenRects(prePartialSwapRects, false);
+            expect(displayStub._screens[0].serverReportedHeight).to.equal(1080);
+            expect(displayStub.serverScreenRect(0)).to.deep.equal({ id: 0, x: 0, y: 0, width: 1920, height: 1080 });
+            expect(displayStub.serverScreenRect(1)).to.deep.equal({ id: 1, x: 1920, y: 0, width: 1920, height: 1200 });
+
+            // Post-removeScreen stale 2-screen ExtendedDesktopSize + _rescale must keep primary native 1:1 (never squish combined _fbWidth=4428)
+            const rescaleTarget = makeMockCanvas(2509, 1405);
+            const rescaleBack = makeMockCanvas(2508, 1404);
+            const rescaleRenderer = new Canvas2DRenderer(rescaleTarget, rescaleBack);
+            const postRemoveStub = {
+                _scale: 1 / dpr,
+                _clipViewport: false,
+                _fbWidth: 4428,
+                _fbHeight: 1404,
+                _container: { getBoundingClientRect: () => ({ width: 2509 / dpr, height: 1405 / dpr }) },
+                _target: rescaleTarget,
+                _renderer: rescaleRenderer,
+                _devicePixelWidth: 2509,
+                _devicePixelHeight: 1405,
+                _devicePixelObserverDpr: dpr,
+                _nativeSurfaceEligible: true,
+                _nativeSurfaceActive: false,
+                _nativePaddingBgColor: 'rgb(40, 40, 40)',
+                _serverScreenRects: [],
+                _lastServerScreenCount: 2,
+                _screens: [{
+                    screenID: 's0', screenIndex: 0, x: 0, y: 0, width: 2326, height: 1304,
+                    serverWidth: 2508, serverHeight: 1404, serverReportedWidth: 2508, serverReportedHeight: 1404,
+                    serverScreenId: 0, scale: 1 / dpr, pixelRatio: dpr, x2: 2508, y2: 1404
+                }],
+                _screenExtentWidth: Display.prototype._screenExtentWidth,
+                _screenExtentHeight: Display.prototype._screenExtentHeight,
+                _rectScreenOverlapArea: Display.prototype._rectScreenOverlapArea,
+                applyServerResolution: Display.prototype.applyServerResolution,
+                applyServerScreenRects: Display.prototype.applyServerScreenRects,
+                _fillNativePaddingStrip: Display.prototype._fillNativePaddingStrip,
+                _repaintNativePaddingIfNeeded: Display.prototype._repaintNativePaddingIfNeeded,
+                _pushAsyncFrame: Display.prototype._pushAsyncFrame,
+                _maxAsyncFrameQueue: 3,
+                _asyncFrameQueue: [[0, 0, [], false, 0, 0]],
+                _flipCnt: 0,
+                _flushing: false,
+                onFrameRendered() {},
+                fillRect: Display.prototype.fillRect,
+                _rescale: Display.prototype._rescale
+            };
+            postRemoveStub.applyServerScreenRects([
+                { id: 1, x: 2508, y: 0, width: 1920, height: 1080 },
+                { id: 0, x: 0, y: 0, width: 2508, height: 1404 }
+            ], false);
+            postRemoveStub._rescale(1 / dpr);
+            expect(postRemoveStub._nativeSurfaceActive).to.equal(true);
+            expect(rescaleTarget.width).to.equal(2509);
+            expect(rescaleTarget.height).to.equal(1405);
+
+            // Oversized pre-shrink draw onto unbuffered odd-sized native Canvas2D repaints the 1px padding strip
+            rescaleTarget._ops.length = 0;
+            postRemoveStub._asyncFrameQueue = [[
+                30,
+                2,
+                [
+                    { type: 'fill', x: 0, y: 0, width: 2560, height: 1440, color: [255, 0, 0], 'frame_id': 30, screenLocations: [{ screenIndex: 0, x: 0, y: 0 }] },
+                    { type: 'flip', 'frame_id': 30, 'rect_cnt': 2, screenLocations: [{ screenIndex: 0, x: 0, y: 0 }] }
+                ],
+                true,
+                2,
+                0
+            ]];
+            postRemoveStub._pushAsyncFrame();
+            const fillOps = rescaleTarget._ops.filter(op => op[0] === 'fillRect');
+            expect(fillOps.slice(-2)).to.deep.equal([
+                ['fillRect', 2508, 0, 1, 1405, 'rgb(40, 40, 40)'],
+                ['fillRect', 0, 1404, 2509, 1, 'rgb(40, 40, 40)']
+            ]);
+        });
+
+        it('Async queue, _flushRectsScreen, removeScreenDecoder, _skipRect, and unconfirmed fbWidth handle VideoFrame and placeholder lifecycles safely', function () {
+            // isNativeSurfaceActive must reject unconfirmed fbWidth=0 / fbHeight=0
+            expect(isNativeSurfaceActive({
+                nativeEligible: true,
+                hasContainer: true,
+                hasTarget: true,
+                screenCount: 2,
+                clipViewport: false,
+                scale: 1 / 1.5,
+                devicePixelRatio: 1.5,
+                serverWidth: 2560,
+                serverHeight: 1440,
+                fbWidth: 0,
+                fbHeight: 0,
+                devicePixelWidth: 2560,
+                devicePixelHeight: 1440
+            })).to.equal(false);
+
+            // Zero-extent single-screen fallback uses _fbWidth/_fbHeight even when wire screenId=1
+            const zeroExtStub = {
+                _fbWidth: 1920,
+                _fbHeight: 1080,
+                _screens: [{ x: 0, y: 0, serverWidth: 0, serverHeight: 0, serverReportedWidth: 0, serverReportedHeight: 0, x2: 0, y2: 0 }],
+                _screenExtentWidth: Display.prototype._screenExtentWidth,
+                _screenExtentHeight: Display.prototype._screenExtentHeight,
+                _rectScreenOverlapArea: Display.prototype._rectScreenOverlapArea,
+                _resolveVideoScreenIndex: Display.prototype._resolveVideoScreenIndex
+            };
+            expect(zeroExtStub._resolveVideoScreenIndex(1, 0, 0, 1920, 1080)).to.equal(0);
+
+            // _flushRectsScreen closes orphaned VideoFrames and decrements higher screenIndex values
+            let closedRemoved = 0;
+            let closedKept = 0;
+            const queueDisplay = {
+                _asyncFrameQueue: [[
+                    10,
+                    2,
+                    [
+                        {
+                            type: 'video_frame',
+                            frame: { close() { closedRemoved++; } },
+                            screenLocations: [{ screenIndex: 1, x: 0, y: 0 }]
+                        },
+                        {
+                            type: 'video_frame',
+                            frame: { close() { closedKept++; } },
+                            screenLocations: [{ screenIndex: 2, x: 0, y: 0 }]
+                        }
+                    ],
+                    false,
+                    0,
+                    0
+                ]],
+                _flushRectsScreen: Display.prototype._flushRectsScreen
+            };
+            queueDisplay._flushRectsScreen(1);
+            expect(closedRemoved).to.equal(1);
+            expect(queueDisplay._asyncFrameQueue[0][2][0].frame).to.equal(null);
+            expect(closedKept).to.equal(0);
+            expect(queueDisplay._asyncFrameQueue[0][2][1].screenLocations[0].screenIndex).to.equal(1);
+
+            // _pushAsyncFrame skips null-frame placeholders without waking secondary BroadcastChannels or logging warnings
+            let channelPosts = 0;
+            let writeBufferCalls = 0;
+            const asyncStub = {
+                _maxAsyncFrameQueue: 3,
+                _asyncFrameQueue: [[
+                    11,
+                    3,
+                    [
+                        { type: 'video_frame', frame: null, 'frame_id': 11, screenLocations: [{ screenIndex: 0, x: 0, y: 0 }] },
+                        { type: 'video_frame', frame: null, 'frame_id': 11, screenLocations: [{ screenIndex: 1, x: 0, y: 0 }] },
+                        { type: 'flip', 'frame_id': 11, 'rect_cnt': 3, screenLocations: [{ screenIndex: 0, x: 0, y: 0 }] }
+                    ],
+                    true,
+                    3,
+                    0
+                ]],
+                _screens: [
+                    { screenIndex: 0 },
+                    { screenIndex: 1, channel: { postMessage() { channelPosts++; } } }
+                ],
+                get screens() { return this._screens; },
+                _renderer: { enableCanvasBuffer: true, _writeCtxBuffer() { writeBufferCalls++; } },
+                _flipCnt: 0,
+                _flushing: false,
+                onFrameRendered() {},
+                _pushAsyncFrame: Display.prototype._pushAsyncFrame
+            };
+            asyncStub._pushAsyncFrame();
+            expect(channelPosts).to.equal(0);
+            expect(writeBufferCalls).to.equal(0);
+
+            // KasmVideoDecoder._skipRect under active WebRTC enqueues placeholder; removeScreenDecoder shifts decoders
+            const skipPushed = [];
+            const dispForKv = {
+                enqueueVideoFrameRect(_sid, fid, x, y, w, h) { skipPushed.push({ fid, x, y, w, h }); }
+            };
+            const rfbWebrtc = {
+                _webrtc: {
+                    _webrtcScreens: new Map([[0, { live: { state: 'connected' } }]])
+                },
+                dispatchEvent() {}
+            };
+            const kv2 = new KasmVideoDecoder(rfbWebrtc, dispForKv);
+            expect(kv2._skipRect(0, 0, 100, 100, null, dispForKv, 24, 77)).to.equal(true);
+            expect(skipPushed.length).to.equal(1);
+            expect(skipPushed[0].fid).to.equal(77);
+
+            let closedDec1 = false;
+            kv2._decoders.set(1, { id: 1, decoder: { state: 'configured', close() { closedDec1 = true; } } });
+            kv2._decoders.set(2, { id: 2, decoder: { state: 'configured', close() {} } });
+            kv2._timestampMap.set(50, { screenId: 1, frameId: 88, x: 0, y: 0, width: 100, height: 100 });
+            kv2._timestampMap.set(51, { screenId: 2, frameId: 89, x: 0, y: 0, width: 100, height: 100 });
+            kv2.removeScreenDecoder(1, dispForKv);
+            expect(closedDec1).to.equal(true);
+            expect(kv2._decoders.has(2)).to.equal(false);
+            expect(kv2._decoders.get(1).id).to.equal(1);
+            expect(kv2._timestampMap.has(50)).to.equal(false);
+            expect(kv2._timestampMap.get(51).screenId).to.equal(1);
+            expect(skipPushed.length).to.equal(2);
+            expect(skipPushed[1].fid).to.equal(88);
+        });
+
+        it('Display._pushAsyncFrame delivers locally decoded secondary frames even if encodedFramePort attaches and guards createImageBitmap against removeScreen shifts', async function () {
+            const rootGlobal = typeof global !== 'undefined' ? global : window;
+            const savedCreateImageBitmap = saveProp(rootGlobal, 'createImageBitmap');
+            const resolvers = [];
+            setMockProp(rootGlobal, 'createImageBitmap', frame => new Promise((resolve) => {
+                resolvers.push({ frame, resolve });
+            }));
+            try {
+                const s1Posts = [];
+                const s2Posts = [];
+                const s1 = {
+                    screenID: 's1',
+                    screenIndex: 1,
+                    encodedFramePort: { postMessage() {} }, // Attached before _pushAsyncFrame!
+                    channel: { postMessage(msg) { s1Posts.push(msg); } }
+                };
+                const s2 = {
+                    screenID: 's2',
+                    screenIndex: 2,
+                    encodedFramePort: null,
+                    channel: { postMessage(msg) { s2Posts.push(msg); } }
+                };
+                let closedF1 = false;
+                let closedF2 = false;
+                const f1 = { format: 'NV12', close() { closedF1 = true; } };
+                const f2 = { format: 'NV12', close() { closedF2 = true; } };
+                const disp = {
+                    _maxAsyncFrameQueue: 3,
+                    _asyncFrameQueue: [[
+                        20,
+                        3,
+                        [
+                            { type: 'video_frame', frame: f1, x: 2508, y: 0, width: 1920, height: 1080, 'frame_id': 20, screenLocations: [{ screenIndex: 1, x: 0, y: 0 }] },
+                            { type: 'video_frame', frame: f2, x: 4428, y: 0, width: 1920, height: 1080, 'frame_id': 20, screenLocations: [{ screenIndex: 2, x: 0, y: 0 }] },
+                            { type: 'flip', 'frame_id': 20, 'rect_cnt': 3, screenLocations: [{ screenIndex: 0, x: 0, y: 0 }] }
+                        ],
+                        true,
+                        3,
+                        0
+                    ]],
+                    _screens: [{ screenIndex: 0 }, s1, s2],
+                    get screens() { return this._screens; },
+                    _renderer: { enableCanvasBuffer: false },
+                    _flipCnt: 0,
+                    _flushing: false,
+                    onFrameRendered() {},
+                    _pushAsyncFrame: Display.prototype._pushAsyncFrame
+                };
+
+                disp._pushAsyncFrame();
+                // Neither f1 nor f2 was prematurely discarded despite s1.encodedFramePort being truthy
+                expect(resolvers.length).to.equal(2);
+                expect(s1Posts.length).to.equal(0);
+                expect(s2Posts.length).to.equal(0);
+
+                // Simulate removeScreen('s1') mid-createImageBitmap: s2 shifts into _screens[1]
+                disp._screens.splice(1, 1);
+                s2.screenIndex = 1;
+
+                let closedBmp1 = false;
+                let closedBmp2 = false;
+                resolvers[0].resolve({ close() { closedBmp1 = true; } });
+                resolvers[1].resolve({ close() { closedBmp2 = true; } });
+                for (let tick = 0; tick < 4; tick++) {
+                    await Promise.resolve();
+                }
+
+                // Removed s1's bitmap was closed and NEVER posted to s2; s2's bitmap + frameComplete arrived on s2
+                expect(closedBmp1).to.equal(true);
+                expect(closedBmp2).to.equal(false);
+                expect(closedF1).to.equal(true);
+                expect(closedF2).to.equal(true);
+                expect(s1Posts.length).to.equal(0);
+                expect(s2Posts.length).to.equal(2);
+                expect(s2Posts[0].eventType).to.equal('rect');
+                expect(s2Posts[1].eventType).to.equal('frameComplete');
+            } finally {
+                restoreProp(savedCreateImageBitmap);
             }
         });
     });

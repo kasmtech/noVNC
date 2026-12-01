@@ -67,9 +67,61 @@ export default class KasmVideoDecoder {
     }
 
     // ===== Private Methods =====
-    _configureDecoder(screen, codec, codecTypeId) {
+    _enqueuePlaceholderRect(display, frameId, x, y, width, height) {
+        const targetDisplay = display || this._display;
+        if (typeof targetDisplay?.enqueueVideoFrameRect === 'function') {
+            targetDisplay.enqueueVideoFrameRect(-1, frameId, x, y, width, height);
+        }
+    }
+
+    _closeDecoderSafe(decoder) {
+        if (decoder && decoder.state !== 'closed') {
+            try {
+                decoder.close();
+            } catch (e) {
+                Log.Debug('Ignoring closed local decoder cleanup error:', e);
+            }
+        }
+    }
+
+    _drainScreenTimestamps(screenIdx, display) {
+        for (const [ts, meta] of this._timestampMap.entries()) {
+            if (screenIdx === null || meta.screenId === screenIdx) {
+                this._timestampMap.delete(ts);
+                this._enqueuePlaceholderRect(display, meta.frameId, meta.x, meta.y, meta.width, meta.height);
+            }
+        }
+    }
+
+    removeScreenDecoder(removedIdx, display) {
+        if (this._decoders.has(removedIdx)) {
+            this._closeDecoderSafe(this._decoders.get(removedIdx).decoder);
+            this._decoders.delete(removedIdx);
+            this._drainScreenTimestamps(removedIdx, display);
+        }
+        const shifted = [];
+        for (const [idx, screen] of this._decoders.entries()) {
+            if (idx > removedIdx) {
+                shifted.push([idx, screen]);
+            }
+        }
+        shifted.sort((a, b) => a[0] - b[0]);
+        for (const [idx, screen] of shifted) {
+            this._decoders.delete(idx);
+            screen.id = idx - 1;
+            this._decoders.set(idx - 1, screen);
+        }
+        for (const meta of this._timestampMap.values()) {
+            if (meta.screenId > removedIdx) {
+                meta.screenId -= 1;
+            }
+        }
+    }
+
+    _configureDecoder(screen, codec, codecTypeId, display) {
         screen.codec = codec;
         screen.codecTypeId = codecTypeId;
+        screen.needKeyFrame = true;
 
         Log.Debug('Configuring decoder for screen: ', screen.id, ' codec: ', VIDEO_CODEC_NAMES[codec], ' width: ', screen.width, ' height: ', screen.height);
 
@@ -85,9 +137,11 @@ export default class KasmVideoDecoder {
 
         try {
             screen.decoder.configure(config);
+            return true;
         } catch (e) {
             Log.Error('Failed to configure decoder: ', e, 'config:', config);
-            this._handleDecoderError();
+            this._handleDecoderError(display);
+            return false;
         }
     }
 
@@ -112,6 +166,8 @@ export default class KasmVideoDecoder {
         }
         if (!webrtcActive) {
             display.clearRect(x, y, width, height, 0, frameId, false);
+        } else {
+            this._enqueuePlaceholderRect(display, frameId, x, y, width, height);
         }
         return true;
     }
@@ -128,16 +184,19 @@ export default class KasmVideoDecoder {
             frame.close();
             return;
         }
+        this._timestampMap.delete(frame.timestamp);
         const {screenId, frameId, x, y, width, height} = metadata;
         Log.Debug('frameId: ', frameId, 'x: ', x, 'y: ', y, 'coded width: ', frame.codedWidth, 'coded height: ', frame.codedHeight);
         this._display.videoFrameRect(screenId, frame, frameId, x, y, width, height);
-        this._timestampMap.delete(frame.timestamp);
     }
 
-    _handleDecoderError() {
+    _handleDecoderError(display) {
         Log.Error('Decoder error triggered - clearing all decoders and switching to image mode');
-        // We need to reset the decoders
+        for (const screen of this._decoders.values()) {
+            this._closeDecoderSafe(screen.decoder);
+        }
         this._decoders.clear();
+        this._drainScreenTimestamps(null, display);
         this._rfb.dispatchEvent(new CustomEvent('imagemode'));
     }
 
@@ -151,58 +210,96 @@ export default class KasmVideoDecoder {
         if (this._decoderRecovery && !keyFrame) {
             ++this._skippedFrames;
 
-            if (this._skippedFrames <= this._rfb.gop)
+            if (this._skippedFrames <= this._rfb.gop) {
+                this._enqueuePlaceholderRect(display, frameId, x, y, width, height);
                 return true;
+            }
 
             // Just switch to image mode
             this._skippedFrames = 0;
             this._decoderRecovery = false;
-            this._handleDecoderError();
+            this._handleDecoderError(display);
+            this._enqueuePlaceholderRect(display, frameId, x, y, width, height);
 
             return true;
         }
 
+        const hasResolver = typeof display._resolveVideoScreenIndex === 'function';
+        const resolvedIdx = hasResolver ?
+            display._resolveVideoScreenIndex(screenId, x, y, width, height) : screenId;
+        if (hasResolver && resolvedIdx < 0) {
+            this._enqueuePlaceholderRect(display, frameId, x, y, width, height);
+            return true;
+        }
+        const targetIdx = resolvedIdx >= 0 ? resolvedIdx : screenId;
+
         // Fast path: secondary screen with a direct MessagePort.
         // Transfer the raw encoded bytes (zero-copy ArrayBuffer) and skip local decode entirely.
-        if (screenId !== 0) {
-            const targetScreen = this._display._screens[screenId];
+        if (targetIdx > 0) {
+            const screens = display?._screens || this._display?._screens;
+            const targetScreen = screens?.[targetIdx];
             if (targetScreen?.encodedFramePort) {
+                if (this._decoders.has(targetIdx)) {
+                    this._closeDecoderSafe(this._decoders.get(targetIdx).decoder);
+                    this._decoders.delete(targetIdx);
+                    this._drainScreenTimestamps(targetIdx, display);
+                    if (!keyFrame) {
+                        this._rfb?._requestFullRefresh?.();
+                    }
+                }
                 const buffer = dataArr.buffer.slice(
                     dataArr.byteOffset, dataArr.byteOffset + dataArr.byteLength);
                 // Translate from global VNC framebuffer coordinates to screen-local coordinates.
-                const localX = x - targetScreen.x;
-                const localY = y - targetScreen.y;
-                targetScreen.encodedFramePort.postMessage({
-                    type: 'encoded_frame',
-                    codec: VIDEO_CODEC_NAMES[codec],
-                    keyFrame: !!keyFrame,
-                    streamMode: codecTypeId,
-                    data: buffer,
-                    x: localX, y: localY, width, height, frameId
-                }, [buffer]);
+                const srvRect = targetScreen.serverScreenRect;
+                const hasSrvRect = srvRect && srvRect.width > 0 && srvRect.height > 0;
+                const originX = (hasSrvRect ? srvRect.x : targetScreen.x) || 0;
+                const originY = (hasSrvRect ? srvRect.y : targetScreen.y) || 0;
+                const localX = x - originX;
+                const localY = y - originY;
+                try {
+                    targetScreen.encodedFramePort.postMessage({
+                        type: 'encoded_frame',
+                        codec: VIDEO_CODEC_NAMES[codec],
+                        keyFrame: !!keyFrame,
+                        streamMode: codecTypeId,
+                        data: buffer,
+                        x: localX, y: localY, width, height, frameId
+                    }, [buffer]);
+                } catch (e) {
+                    Log.Warn('Secondary encodedFramePort postMessage failed, detaching port:', e);
+                    targetScreen.encodedFramePort = null;
+                    this._enqueuePlaceholderRect(display, frameId, x, y, width, height);
+                    this._rfb?._requestFullRefresh?.();
+                    return true;
+                }
                 // Push a null-frame placeholder so the primary's async queue rect count
                 // stays correct. Without this the primary frame never reaches its expected
                 // rect count and stalls, showing characters one keystroke late.
-                display.enqueueVideoFrameRect(screenId, frameId, x, y, width, height);
+                display.enqueueVideoFrameRect(targetIdx, frameId, x, y, width, height);
                 return true;
             }
         }
 
         let screen;
-        if (this._decoders.has(screenId)) {
-            screen = this._decoders.get(screenId);
-            if (screen.decoder.state === 'closed' && !this._decoderRecovery) {
-                this._decoderRecovery = true;
-                this._decoders.delete(screenId);
-                this._rfb._requestFullRefresh();
+        if (this._decoders.has(targetIdx)) {
+            screen = this._decoders.get(targetIdx);
+            if (screen.decoder.state === 'closed') {
+                this._decoders.delete(targetIdx);
+                this._drainScreenTimestamps(targetIdx, display);
+                if (!this._decoderRecovery) {
+                    this._decoderRecovery = true;
+                    this._rfb?._requestFullRefresh?.();
+                }
+                this._enqueuePlaceholderRect(display, frameId, x, y, width, height);
 
                 return true;
             }
         } else {
             screen = {
-                id: screenId,
+                id: targetIdx,
                 width: width,
                 height: height,
+                needKeyFrame: true,
                 decoder: new VideoDecoder({
                     output: (frame) => {
                         try {
@@ -217,37 +314,54 @@ export default class KasmVideoDecoder {
                             name: e.name,
                             decoderState: screen.decoder.state
                         });
-                        this._handleDecoderError();
+                        this._handleDecoderError(display);
                     }
                 })
             };
-            Log.Debug('Created new decoder for screen: ', screenId);
-            this._decoders.set(screenId, screen);
+            Log.Debug('Created new decoder for screen: ', targetIdx);
+            this._decoders.set(targetIdx, screen);
         }
 
-        if (width !== screen.width || height !== screen.height) {
-            this._updateSize(screen, width, height);
-            this._configureDecoder(screen, codec, codecTypeId);
-        }
-
-        // Receiving last frames after the switch
-        if (codec !== screen.codec || codecTypeId !== screen.codecTypeId || screen.codecTypeId !== this._rfb.streamMode) {
-            if (!keyFrame)
+        const sizeChanged = width !== screen.width || height !== screen.height;
+        const codecChanged = codec !== screen.codec ||
+            codecTypeId !== screen.codecTypeId ||
+            screen.codecTypeId !== this._rfb.streamMode;
+        if (sizeChanged || codecChanged) {
+            if (!keyFrame) {
+                if (sizeChanged) {
+                    this._rfb?._requestFullRefresh?.();
+                }
+                this._enqueuePlaceholderRect(display, frameId, x, y, width, height);
                 return true;
-
-            this._configureDecoder(screen, codec, codecTypeId);
+            }
+            if (sizeChanged) {
+                this._updateSize(screen, width, height);
+            }
+            if (!this._configureDecoder(screen, codec, codecTypeId, display)) {
+                this._enqueuePlaceholderRect(display, frameId, x, y, width, height);
+                return true;
+            }
         }
 
+        if (screen.needKeyFrame) {
+            if (!keyFrame) {
+                this._enqueuePlaceholderRect(display, frameId, x, y, width, height);
+                return true;
+            }
+            screen.needKeyFrame = false;
+        }
+
+        const ts = ++this._timestamp;
         const vidChunk = new EncodedVideoChunk({
             type: keyFrame ? 'key' : 'delta',
             data: dataArr,
-            timestamp: ++this._timestamp,
+            timestamp: ts,
         });
 
         Log.Debug('Type ', vidChunk.type, ' timestamp: ', vidChunk.timestamp, ' bytelength ', vidChunk.byteLength);
 
-        this._timestampMap.set(this._timestamp, {
-            screenId,
+        this._timestampMap.set(ts, {
+            screenId: targetIdx,
             frameId,
             x,
             y,
@@ -265,14 +379,18 @@ export default class KasmVideoDecoder {
                 this._decoderRecovery = false;
             }
         } catch (e) {
-            Log.Error('DECODE FAILURE - Screen: ', screenId,
-                'Key frame ', keyFrame, ' frame_id: ', frameId,
-                ' x: ', x, ' y: ', y, ' width: ', width, ' height: ', height,
-                ' codec: ', codec, ' codec_string: ', VIDEO_CODEC_NAMES[codec],
-                ' decoder_state: ', screen.decoder.state,
-                ' error: ', e);
+            Log.Error('DECODE FAILURE - Screen: ', targetIdx,
+                      'Key frame ', keyFrame, ' frame_id: ', frameId,
+                      ' x: ', x, ' y: ', y, ' width: ', width, ' height: ', height,
+                      ' codec: ', codec, ' codec_string: ', VIDEO_CODEC_NAMES[codec],
+                      ' decoder_state: ', screen.decoder.state,
+                      ' error: ', e);
 
-            this._handleDecoderError();
+            const hadTs = this._timestampMap.delete(ts);
+            this._handleDecoderError(display);
+            if (hadTs) {
+                this._enqueuePlaceholderRect(display, frameId, x, y, width, height);
+            }
         }
         return true;
     }
@@ -324,12 +442,10 @@ export default class KasmVideoDecoder {
 
     dispose() {
         for (let screen of this._decoders.values()) {
-            screen.decoder.close();
+            this._closeDecoderSafe(screen.decoder);
         }
         this._decoders.clear();
 
-        for (let timestamp of this._timestampMap.keys()) {
-            this._timestampMap.delete(timestamp);
-        }
+        this._timestampMap.clear();
     }
 }

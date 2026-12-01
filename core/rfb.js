@@ -148,6 +148,7 @@ export default class RFB extends EventTargetMixin {
         this._supportsSetDesktopSize = false;
         this._connectionID = window.location.href.split('?')[0].match(/^(.+)(\/)/)[0];
         this._screenFlags = 0;
+        this._primaryServerScreenId = null;
         this._qemuExtKeyEventSupported = false;
 
         // kasm defaults
@@ -345,7 +346,8 @@ export default class RFB extends EventTargetMixin {
         });
         this._iosKeyboard = !isIOS() ? null : new IOSKeyboard(this._canvas, touchInput, {
             toRemote: (clientX, clientY) => {
-                const pos = clientToElement(clientX, clientY, this._canvas);
+                let pos = clientToElement(clientX, clientY, this._canvas);
+                pos = this._clampSecondaryPointer(pos.x, pos.y, clientX, clientY);
                 return { x: this._display.absX(pos.x), y: this._display.absY(pos.y) };
             },
             enabled: () => this.autoKeyboard,
@@ -1548,8 +1550,10 @@ export default class RFB extends EventTargetMixin {
                 throw e;
             }
         }
+        this._decoders[encodings.encodingKasmVideo]?.dispose?.();
         this._display.dispose();
         clearTimeout(this._resizeTimeout);
+        this._resizeTimeout = null;
         clearTimeout(this._mouseMoveTimer);
         window.localStorage.removeItem('lastWindow')
         Log.Debug("<< RFB.disconnect");
@@ -2531,7 +2535,7 @@ export default class RFB extends EventTargetMixin {
     }
 
     _clampSecondaryPointer(x, y, clientX, clientY) {
-        if (this._isPrimaryDisplay || !this._display?._nativeSurfaceActive) {
+        if (!this._display?._nativeSurfaceActive) {
             return { x, y };
         }
         const vp = this._display.screens?.[0];
@@ -2553,11 +2557,20 @@ export default class RFB extends EventTargetMixin {
 
         if (this._pointerLock && this._directMouseEnabled) {
             this._sendDirectMouse(0, 0, this._mouseButtonMask, dX, dY);
-        } else if (this._isPrimaryDisplay) {
-            RFB.messages.pointerEventClamped(this._sock, this._display.absX(x), this._display.absY(y), 0, dX, dY);
         } else {
             const clamped = this._clampSecondaryPointer(x, y);
-            this._proxyRFBMessage('scroll', [ clamped.x, clamped.y, dX, dY ]);
+            if (this._isPrimaryDisplay) {
+                RFB.messages.pointerEventClamped(
+                    this._sock,
+                    this._display.absX(clamped.x),
+                    this._display.absY(clamped.y),
+                    0,
+                    dX,
+                    dY
+                );
+            } else {
+                this._proxyRFBMessage('scroll', [ clamped.x, clamped.y, dX, dY ]);
+            }
         }
     }
 
@@ -2754,7 +2767,8 @@ export default class RFB extends EventTargetMixin {
         const changed = ev.changedTouches;
         for (let i = 0; i < changed.length; i++) {
             const touch = changed[i];
-            const pos = clientToElement(touch.clientX, touch.clientY, this._canvas);
+            let pos = clientToElement(touch.clientX, touch.clientY, this._canvas);
+            pos = this._clampSecondaryPointer(pos.x, pos.y, touch.clientX, touch.clientY);
             const x = this._display.absX(pos.x);
             const y = this._display.absY(pos.y);
             // Browser touch identifiers can be large or negative; coerce to an
@@ -4827,15 +4841,18 @@ export default class RFB extends EventTargetMixin {
             if (i == 0) {
                 this._screenIndex = 0;
                 this._screenFlags = this._sock.rQshiftBytes(4); // flags
+                if (numberOfScreens === 1) {
+                    this._primaryServerScreenId = sI >>> 0;
+                }
             } else {
                 this._sock.rQskipBytes(4);
             }
 
-            this._display.applyServerResolution(w, h, i);
-            screenRects.push({ x: x, y: y, width: w, height: h });
+            screenRects.push({ id: sI >>> 0, x: x, y: y, width: w, height: h });
             Log.Debug(`Server reported screen ${sI} with resolution ${w}x${h} at ${x}x${y}`);
         }
-        this._display.applyServerScreenRects(screenRects);
+        const clientConfirmed = this._FBU.x === 1 && this._FBU.y === 0 && !this._resizeTimeout;
+        this._display.applyServerScreenRects(screenRects, clientConfirmed);
 
         /*
          * The x-position indicates the reason for the change:

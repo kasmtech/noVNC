@@ -2,13 +2,18 @@
 const expect = chai.expect;
 
 import RFB from '../core/rfb.js';
+import Display from '../core/display.js';
 import KasmVideoDecoder from '../core/decoders/kasmvideo.js';
 import { encodings } from '../core/encodings.js';
 import {
+    MAX_VIDEO_SCREEN_ID,
     deriveConnectionID,
+    isValidVideoScreenId,
+    normalizeServerScreenId,
     normalizeWaylandRect,
     compactMonitorRects,
     computeMonitorBounds,
+    sanitizeServerScreenIds,
     validateDesktopLayout,
 } from '../core/util/multi-monitor.js';
 import UI from '../app/ui.js';
@@ -890,9 +895,9 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
 
         const setDesktopSizeSpy = sinon.spy(RFB.messages, 'setDesktopSize');
         try {
-            // Build ExtendedDesktopSize FBU from Xvnc with 2 existing screens:
-            // Screen 0: id=0x0000003b, x=2508, y=0, w=2512, h=1408
-            // Screen 1: id=0x00000249, x=0,    y=0, w=2508, h=1404
+            // Build ExtendedDesktopSize FBU from Xvnc with 2 existing valid encoder IDs (< 8):
+            // Screen 0: id=0x00000002, x=2508, y=0, w=2512, h=1408
+            // Screen 1: id=0x00000003, x=0,    y=0, w=2508, h=1404
             const extMsg = [
                 0x00, 0x00, 0x00, 0x01,             // FBU, 1 rect
                 0x00, 0x00, 0x00, 0x00,             // reason=0, status=0
@@ -900,15 +905,15 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
                 (1408 >> 8) & 0xff, 1408 & 0xff,    // fbHeight=1408
                 0xff, 0xff, 0xfe, 0xcc,             // ExtendedDesktopSize (-308)
                 0x02, 0x00, 0x00, 0x00,             // 2 screens + padding
-                // Screen 0: id=0x3b, x=2508, y=0, w=2512, h=1408, flags=0
-                0x00, 0x00, 0x00, 0x3b,
+                // Screen 0: id=0x02, x=2508, y=0, w=2512, h=1408, flags=0
+                0x00, 0x00, 0x00, 0x02,
                 (2508 >> 8) & 0xff, 2508 & 0xff,
                 0x00, 0x00,
                 (2512 >> 8) & 0xff, 2512 & 0xff,
                 (1408 >> 8) & 0xff, 1408 & 0xff,
                 0x00, 0x00, 0x00, 0x00,
-                // Screen 1: id=0x249, x=0, y=0, w=2508, h=1404, flags=0
-                0x00, 0x00, 0x02, 0x49,
+                // Screen 1: id=0x03, x=0, y=0, w=2508, h=1404, flags=0
+                0x00, 0x00, 0x00, 0x03,
                 0x00, 0x00,
                 0x00, 0x00,
                 (2508 >> 8) & 0xff, 2508 & 0xff,
@@ -919,7 +924,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             // Server sends initial ExtendedDesktopSize BEFORE secondary has reattached
             primary._sock._websocket._receiveData(new Uint8Array(extMsg));
 
-            // MUST NOT send a 1-screen SetDesktopSize (which would unplug VNC-1 and evacuate windows!)
+            // MUST NOT send a 1-screen SetDesktopSize (which would unplug secondary and evacuate windows!)
             expect(setDesktopSizeSpy.calledOnce).to.equal(false);
 
             // 30ms later, secondary reattaches with exact matching size 2508x1404
@@ -936,7 +941,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             expect(primary._display.screens[0].x).to.equal(2508);
             expect(primary._display.screens[1].x).to.equal(0);
 
-            // Now resize secondary slightly (2508x1404 -> 2508x1400): SetDesktopSize MUST preserve IDs 0x3b & 0x249!
+            // Now resize secondary slightly (2508x1404 -> 2508x1400): SetDesktopSize MUST preserve IDs 0x02 & 0x03!
             Object.defineProperty(sec._target, 'offsetHeight', { value: 1400, configurable: true });
             sec._target.getBoundingClientRect = () => ({ left: 0, top: 0, width: 2508, height: 1400 });
             sec._requestRemoteResize();
@@ -945,8 +950,8 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             expect(setDesktopSizeSpy.calledOnce).to.equal(true);
             const sentSize = setDesktopSizeSpy.firstCall.args[1];
             expect(sentSize.screens.length).to.equal(2);
-            expect(sentSize.screens[0].serverScreenId).to.equal(0x3b);
-            expect(sentSize.screens[1].serverScreenId).to.equal(0x249);
+            expect(sentSize.screens[0].serverScreenId).to.equal(0x02);
+            expect(sentSize.screens[1].serverScreenId).to.equal(0x03);
         } finally {
             setDesktopSizeSpy.restore();
         }
@@ -1130,7 +1135,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             ]
         });
 
-        // 1. Server initially reports 2 screens: VNC-0 (0x3b) at 2508,0 and VNC-1 (0x249) at 0,0
+        // 1. Server initially reports 2 screens: id 2 at 2508,0 and id 3 at 0,0
         const initialExt = [
             0x00, 0x00, 0x00, 0x01,
             0x00, 0x01, 0x00, 0x00,
@@ -1138,15 +1143,15 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             (1408 >> 8) & 0xff, 1408 & 0xff,
             0xff, 0xff, 0xfe, 0xcc,
             0x02, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x3b, (2508 >> 8) & 0xff, 2508 & 0xff, 0x00, 0x00, (2512 >> 8) & 0xff, 2512 & 0xff, (1408 >> 8) & 0xff, 1408 & 0xff, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x02, 0x49, 0x00, 0x00, 0x00, 0x00, (2508 >> 8) & 0xff, 2508 & 0xff, (1404 >> 8) & 0xff, 1404 & 0xff, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x02, (2508 >> 8) & 0xff, 2508 & 0xff, 0x00, 0x00, (2512 >> 8) & 0xff, 2512 & 0xff, (1408 >> 8) & 0xff, 1408 & 0xff, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, (2508 >> 8) & 0xff, 2508 & 0xff, (1404 >> 8) & 0xff, 1404 & 0xff, 0x00, 0x00, 0x00, 0x00,
         ];
         primary._sock._websocket._receiveData(new Uint8Array(initialExt));
 
         const setDesktopSizeSpy = sinon.spy(RFB.messages, 'setDesktopSize');
         try {
 
-            // 2. XFCE xfsettingsd inside X11 spontaneously disables VNC-0 (reason=0, 1 screen left: VNC-1 0x249 at 0,0)
+            // 2. XFCE xfsettingsd inside X11 spontaneously disables screen id 2 (reason=0, 1 screen left: id 3 at 0,0)
             const collapsedExt = [
                 0x00, 0x00, 0x00, 0x01,
                 0x00, 0x00, 0x00, 0x00, // reason = 0 (server resized on its own)
@@ -1154,17 +1159,17 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
                 (1404 >> 8) & 0xff, 1404 & 0xff,
                 0xff, 0xff, 0xfe, 0xcc,
                 0x01, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x02, 0x49, 0x00, 0x00, 0x00, 0x00, (2508 >> 8) & 0xff, 2508 & 0xff, (1404 >> 8) & 0xff, 1404 & 0xff, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, (2508 >> 8) & 0xff, 2508 & 0xff, (1404 >> 8) & 0xff, 1404 & 0xff, 0x00, 0x00, 0x00, 0x00,
             ];
             primary._sock._websocket._receiveData(new Uint8Array(collapsedExt));
 
-            // 3. Advance 600ms: client must automatically re-assert 2 screens AND keep VNC-0 (0x3b) on screen 0 and VNC-1 (0x249) on screen 1!
+            // 3. Advance 600ms: client must automatically re-assert 2 screens AND keep id 2 on screen 0 and id 3 on screen 1!
             clock.tick(600);
             expect(setDesktopSizeSpy.calledOnce).to.equal(true);
             const reasserted = setDesktopSizeSpy.firstCall.args[1];
             expect(reasserted.screens.length).to.equal(2);
-            expect(reasserted.screens[0].serverScreenId).to.equal(0x3b);
-            expect(reasserted.screens[1].serverScreenId).to.equal(0x249);
+            expect(reasserted.screens[0].serverScreenId).to.equal(0x02);
+            expect(reasserted.screens[1].serverScreenId).to.equal(0x03);
         } finally {
             setDesktopSizeSpy.restore();
         }
@@ -1178,7 +1183,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
 
         const setDesktopSizeSpy = sinon.spy(RFB.messages, 'setDesktopSize');
         try {
-            // Server has 3 screens in order: [0x3b @ (1280,0) 1920x1080, 0x249 @ (0,0) 1280x720, 0x24a @ (3200,180) 1600x900]
+            // Server has 3 screens in order: [0x02 @ (1280,0) 1920x1080, 0x03 @ (0,0) 1280x720, 0x04 @ (3200,180) 1600x900]
             const ext3 = [
                 0x00, 0x00, 0x00, 0x01,
                 0x00, 0x00, 0x00, 0x00,
@@ -1186,9 +1191,9 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
                 (1080 >> 8) & 0xff, 1080 & 0xff,
                 0xff, 0xff, 0xfe, 0xcc,
                 0x03, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x3b, (1280 >> 8) & 0xff, 1280 & 0xff, 0x00, 0x00, (1920 >> 8) & 0xff, 1920 & 0xff, (1080 >> 8) & 0xff, 1080 & 0xff, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x02, 0x49, 0x00, 0x00, 0x00, 0x00, (1280 >> 8) & 0xff, 1280 & 0xff, (720 >> 8) & 0xff, 720 & 0xff, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x02, 0x4a, (3200 >> 8) & 0xff, 3200 & 0xff, (180 >> 8) & 0xff, 180 & 0xff, (1600 >> 8) & 0xff, 1600 & 0xff, (900 >> 8) & 0xff, 900 & 0xff, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x02, (1280 >> 8) & 0xff, 1280 & 0xff, 0x00, 0x00, (1920 >> 8) & 0xff, 1920 & 0xff, (1080 >> 8) & 0xff, 1080 & 0xff, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, (1280 >> 8) & 0xff, 1280 & 0xff, (720 >> 8) & 0xff, 720 & 0xff, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x04, (3200 >> 8) & 0xff, 3200 & 0xff, (180 >> 8) & 0xff, 180 & 0xff, (1600 >> 8) & 0xff, 1600 & 0xff, (900 >> 8) & 0xff, 900 & 0xff, 0x00, 0x00, 0x00, 0x00,
             ];
             primary._sock._websocket._receiveData(new Uint8Array(ext3));
             expect(setDesktopSizeSpy.calledOnce).to.equal(false);
@@ -1208,11 +1213,11 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
                 ]
             });
 
-            // Because screen indices 1 & 2 are swapped vs server rects, SetDesktopSize MUST be sent with [0x3b, 0x24a, 0x249]!
+            // Because screen indices 1 & 2 are swapped vs server rects, SetDesktopSize MUST be sent with [0x02, 0x04, 0x03]!
             clock.tick(600);
             expect(setDesktopSizeSpy.calledOnce).to.equal(true);
             const sent = setDesktopSizeSpy.firstCall.args[1];
-            expect(sent.screens.map(s => s.serverScreenId)).to.deep.equal([0x3b, 0x24a, 0x249]);
+            expect(sent.screens.map(s => s.serverScreenId)).to.deep.equal([0x02, 0x04, 0x03]);
 
             // Verify WebRTC _teardownAllWebRTCScreens removes _webrtcLayer so ResizeObserver is recreated on re-enable
             const host = document.createElement('div');
@@ -1327,8 +1332,8 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
             (3520 >> 8) & 0xff, 3520 & 0xff, (1080 >> 8) & 0xff, 1080 & 0xff,
             0xff, 0xff, 0xfe, 0xcc, 0x02, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x3b, 0x00, 0x00, 0x00, 0x00, (1600 >> 8) & 0xff, 1600 & 0xff, (900 >> 8) & 0xff, 900 & 0xff, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x02, 0x49, (1600 >> 8) & 0xff, 1600 & 0xff, 0x00, 0x00, (1920 >> 8) & 0xff, 1920 & 0xff, (1080 >> 8) & 0xff, 1080 & 0xff, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, (1600 >> 8) & 0xff, 1600 & 0xff, (900 >> 8) & 0xff, 900 & 0xff, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x03, (1600 >> 8) & 0xff, 1600 & 0xff, 0x00, 0x00, (1920 >> 8) & 0xff, 1920 & 0xff, (1080 >> 8) & 0xff, 1080 & 0xff, 0x00, 0x00, 0x00, 0x00,
         ];
         priResized._sock._websocket._receiveData(new Uint8Array(extOld));
         // Primary's canvas must NOT expand to full 3520px fbWidth while awaiting secondary reattach!
@@ -1489,8 +1494,8 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
                 0x0f, 0x00, (1080 >> 8) & 0xff, 1080 & 0xff,
                 0xff, 0xff, 0xfe, 0xcc,
                 0x02, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x3b, 0x00, 0x00, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00,
-                0x00, 0x00, 0x02, 0x49, 0x07, 0x80, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00
+                0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x03, 0x07, 0x80, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00
             ];
             primaryScale._sock._websocket._receiveData(new Uint8Array(extServerTwoScreens));
             expect(primaryScale._display.screens.length).to.equal(1);
@@ -1547,8 +1552,8 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
         primaryTimeout._scaleViewport = true;
         primaryTimeout._updateConnectionState('connected');
         primaryTimeout._serverScreenRects = [
-            { id: 0x3b, flags: 0, x: 0, y: 0, width: 1920, height: 1080 },
-            { id: 0x249, flags: 0, x: 1920, y: 0, width: 1920, height: 1080 }
+            { id: 0x02, flags: 0, x: 0, y: 0, width: 1920, height: 1080 },
+            { id: 0x03, flags: 0, x: 1920, y: 0, width: 1920, height: 1080 }
         ];
         primaryTimeout._display.resize(3840, 1080);
         expect(primaryTimeout._display.screens[0].serverWidth).to.equal(1920);
@@ -1562,7 +1567,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             0x0f, 0x00, (1080 >> 8) & 0xff, 1080 & 0xff,
             0xff, 0xff, 0xfe, 0xcc,
             0x01, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x3b, 0x00, 0x00, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00
+            0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00
         ];
         primaryTimeout._sock._websocket._receiveData(new Uint8Array(extInitial));
         // Wait past 1500ms reattach window without any secondary connecting
@@ -1577,7 +1582,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
         window.sessionStorage.clear();
         UI.savedServerScreens = { primaryServerScreenId: null, knownServerScreenIds: [] };
 
-        // 1. First session discovers [0x3b, 0x249] via serverscreenschanged and persists to sessionStorage
+        // 1. First session discovers [0x02, 0x03] via serverscreenschanged and persists to sessionStorage
         const rfb1 = makePrimaryRFB(1920, 1080);
         rfb1.addEventListener('serverscreenschanged', UI._onServerScreensChanged);
         const extTwoScreens = [
@@ -1586,21 +1591,21 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             0x0f, 0x00, (1080 >> 8) & 0xff, 1080 & 0xff,
             0xff, 0xff, 0xfe, 0xcc,
             0x02, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x3b, 0x00, 0x00, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x02, 0x49, 0x07, 0x80, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00
+            0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x03, 0x07, 0x80, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00
         ];
         rfb1._sock._websocket._receiveData(new Uint8Array(extTwoScreens));
-        expect(UI.savedServerScreens.primaryServerScreenId).to.equal(0x3b);
-        expect(UI.savedServerScreens.knownServerScreenIds).to.deep.equal([0x3b, 0x249]);
+        expect(UI.savedServerScreens.primaryServerScreenId).to.equal(0x02);
+        expect(UI.savedServerScreens.knownServerScreenIds).to.deep.equal([0x02, 0x03]);
 
         // Clear in-memory state to simulate page reload while sessionStorage remains
         rfb1.disconnect();
         UI.savedServerScreens = { primaryServerScreenId: null, knownServerScreenIds: [] };
         UI._loadSavedServerScreens();
-        expect(UI.savedServerScreens.primaryServerScreenId).to.equal(0x3b);
-        expect(UI.savedServerScreens.knownServerScreenIds).to.deep.equal([0x3b, 0x249]);
+        expect(UI.savedServerScreens.primaryServerScreenId).to.equal(0x02);
+        expect(UI.savedServerScreens.knownServerScreenIds).to.deep.equal([0x02, 0x03]);
 
-        // 2. Reconnect seeded with saved IDs: server initially reports ONLY [0x249]
+        // 2. Reconnect seeded with saved IDs: server initially reports ONLY [0x03]
         const host2 = document.createElement('div');
         Object.defineProperty(host2, 'offsetWidth', { value: 1920, configurable: true });
         Object.defineProperty(host2, 'offsetHeight', { value: 1080, configurable: true });
@@ -1628,12 +1633,12 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             0x07, 0x80, (1080 >> 8) & 0xff, 1080 & 0xff,
             0xff, 0xff, 0xfe, 0xcc,
             0x01, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x02, 0x49, 0x00, 0x00, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00
+            0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00
         ];
         rfb2._sock._websocket._receiveData(new Uint8Array(extOnlySecondaryId));
-        // Must preserve primary=0x3b and keep knownServerScreenIds containing 0x3b and 0x249!
-        expect(rfb2._primaryServerScreenId).to.equal(0x3b);
-        expect(rfb2._knownServerScreenIds).to.deep.equal([0x3b, 0x249]);
+        // Must preserve primary=0x02 and keep knownServerScreenIds containing 0x02 and 0x03!
+        expect(rfb2._primaryServerScreenId).to.equal(0x02);
+        expect(rfb2._knownServerScreenIds).to.deep.equal([0x02, 0x03]);
 
         const plan = {
             serverWidth: 3840,
@@ -1644,10 +1649,10 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             ]
         };
         rfb2._assignServerScreenIds(plan);
-        expect(plan.screens[0].serverScreenId).to.equal(0x3b);
-        expect(plan.screens[1].serverScreenId).to.equal(0x249);
+        expect(plan.screens[0].serverScreenId).to.equal(0x02);
+        expect(plan.screens[1].serverScreenId).to.equal(0x03);
 
-        // 3. Reconnect after server restart (reports completely new ID [0x999]) -> must reset stale seeded IDs!
+        // 3. Reconnect after server restart (reports completely new valid ID [0x05]) -> must reset stale seeded IDs!
         const host3 = document.createElement('div');
         Object.defineProperty(host3, 'offsetWidth', { value: 1920, configurable: true });
         Object.defineProperty(host3, 'offsetHeight', { value: 1080, configurable: true });
@@ -1674,11 +1679,11 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             0x07, 0x80, (1080 >> 8) & 0xff, 1080 & 0xff,
             0xff, 0xff, 0xfe, 0xcc,
             0x01, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x09, 0x99, 0x00, 0x00, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00
+            0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00
         ];
         rfb3._sock._websocket._receiveData(new Uint8Array(extRestartedServer));
-        expect(rfb3._primaryServerScreenId).to.equal(0x999);
-        expect(rfb3._knownServerScreenIds).to.deep.equal([0x999]);
+        expect(rfb3._primaryServerScreenId).to.equal(0x05);
+        expect(rfb3._knownServerScreenIds).to.deep.equal([0x05]);
     });
 
     it('should connect both displays on Monitor 1 Connect across open/reopened 1->2 and 2->1 transitions', function () {
@@ -1848,7 +1853,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
 
             // First server update arrives while server is currently in 1-display mode (1 -> 2 transition)
             p1._sock._websocket._receiveData(buildServerExtDesktop([
-                { id: 0x3b, x: 0, y: 0, width: 1920, height: 1080 }
+                { id: 0x02, x: 0, y: 0, width: 1920, height: 1080 }
             ], 0, 0));
 
             // ScreenUI should have auto-reattached to UI.rfb!
@@ -1866,7 +1871,7 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             // Simulate other-client (reason=2) dropping screen count to 1 -> must re-assert 2 screens!
             sent.length = 0;
             p1._sock._websocket._receiveData(buildServerExtDesktop([
-                { id: 0x3b, x: 0, y: 0, width: 1920, height: 1080 }
+                { id: 0x02, x: 0, y: 0, width: 1920, height: 1080 }
             ], 2, 0));
             clock.tick(600);
             expect(decodeLastSetDesktopSize().screens.length).to.equal(2);
@@ -1923,8 +1928,8 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             pWork._clipViewport = true;
             pWork._updateConnectionState('connected');
             pWork._sock._websocket._receiveData(buildServerExtDesktop([
-                { id: 0x3b, x: 0, y: 0, width: 1920, height: 1080 },
-                { id: 0x249, x: 1920, y: 0, width: 1920, height: 1080 }
+                { id: 0x02, x: 0, y: 0, width: 1920, height: 1080 },
+                { id: 0x03, x: 1920, y: 0, width: 1920, height: 1080 }
             ], 0, 0));
             expect(decodeLastSetDesktopSize().screens.length).to.equal(1);
             UI.disconnect();
@@ -2157,8 +2162,8 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
             (3200 >> 8) & 0xff, 3200 & 0xff, (1080 >> 8) & 0xff, 1080 & 0xff,
             0xff, 0xff, 0xfe, 0xcc, 0x02, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x3b, 0x00, 0x00, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x02, 0x49, 0x07, 0x80, 0x00, 0x00, 0x05, 0x00, 0x02, 0xd0, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x03, 0x07, 0x80, 0x00, 0x00, 0x05, 0x00, 0x02, 0xd0, 0x00, 0x00, 0x00, 0x00,
         ];
         priNoRes._sock._websocket._receiveData(new Uint8Array(extLater));
         expect(priNoRes._canvas.width).to.equal(1920);
@@ -2175,19 +2180,19 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
         sec2.attachSecondaryDisplay(null);
         for (let i = 0; i < 6; i++) await nextTick();
 
-        // Assign serverScreenIds [0x3b, 0x249, 0x24a]
+        // Assign serverScreenIds [0x02, 0x03, 0x04]
         const ext3 = [
             0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
             (4800 >> 8) & 0xff, 4800 & 0xff, (1080 >> 8) & 0xff, 1080 & 0xff,
             0xff, 0xff, 0xfe, 0xcc, 0x03, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x3b, 0x00, 0x00, 0x00, 0x00, (1920 >> 8) & 0xff, 1920 & 0xff, (1080 >> 8) & 0xff, 1080 & 0xff, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x02, 0x49, (1920 >> 8) & 0xff, 1920 & 0xff, 0x00, 0x00, (1280 >> 8) & 0xff, 1280 & 0xff, (720 >> 8) & 0xff, 720 & 0xff, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x02, 0x4a, (3200 >> 8) & 0xff, 3200 & 0xff, 0x00, 0x00, (1600 >> 8) & 0xff, 1600 & 0xff, (900 >> 8) & 0xff, 900 & 0xff, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, (1920 >> 8) & 0xff, 1920 & 0xff, (1080 >> 8) & 0xff, 1080 & 0xff, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x03, (1920 >> 8) & 0xff, 1920 & 0xff, 0x00, 0x00, (1280 >> 8) & 0xff, 1280 & 0xff, (720 >> 8) & 0xff, 720 & 0xff, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x04, (3200 >> 8) & 0xff, 3200 & 0xff, 0x00, 0x00, (1600 >> 8) & 0xff, 1600 & 0xff, (900 >> 8) & 0xff, 900 & 0xff, 0x00, 0x00, 0x00, 0x00,
         ];
         primary._sock._websocket._receiveData(new Uint8Array(ext3));
         clock.tick(600);
-        expect(primary._display.screens[1].serverScreenId).to.equal(0x249);
-        expect(primary._display.screens[2].serverScreenId).to.equal(0x24a);
+        expect(primary._display.screens[1].serverScreenId).to.equal(0x03);
+        expect(primary._display.screens[2].serverScreenId).to.equal(0x04);
 
         // Queue a rect + VideoFrames across screens 1 and 2 before removing screen 1
         let closed1 = 0;
@@ -2211,9 +2216,9 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
             expect(qFrame[2][1].screenLocations[0].screenIndex).to.equal(1);
             // Stale WebRTC relay queue for shifted index discarded
             expect(primary._display._webrtcRelayQueue.has(1)).to.equal(false);
-            // Sec2 must keep its RandR ID 0x24a rather than stealing closed Sec1's 0x249!
+            // Sec2 must keep its encoder ID 0x04 rather than stealing closed Sec1's 0x03!
             expect(setDesktopSizeSpy.calledOnce).to.equal(true);
-            expect(setDesktopSizeSpy.firstCall.args[1].screens.map(s => s.serverScreenId)).to.deep.equal([0x3b, 0x24a]);
+            expect(setDesktopSizeSpy.firstCall.args[1].screens.map(s => s.serverScreenId)).to.deep.equal([0x02, 0x04]);
         } finally {
             setDesktopSizeSpy.restore();
         }
@@ -2544,12 +2549,12 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
         const secExt = makeSecondaryRFB(1280, 720);
         secExt.attachSecondaryDisplay(null);
         priExt._display.applyServerResolution(0, 0, 1);
-        priExt._primaryServerScreenId = 0x10;
+        priExt._primaryServerScreenId = 0x01;
         priExt._FBU = { x: 0, y: 0, width: 3200, height: 1080, encoding: 0 };
         priExt._sock._rQ = new Uint8Array([
             2, 0, 0, 0,
-            0x00, 0x00, 0x00, 0x20, 0x07, 0x80, 0x00, 0x00, 0x05, 0x00, 0x02, 0xd0, 0, 0, 0, 0,
-            0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0, 0, 0, 0,
+            0x00, 0x00, 0x00, 0x02, 0x07, 0x80, 0x00, 0x00, 0x05, 0x00, 0x02, 0xd0, 0, 0, 0, 0,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x07, 0x80, 0x04, 0x38, 0, 0, 0, 0,
         ]);
         priExt._sock._rQi = 0;
         priExt._sock._rQlen = priExt._sock._rQ.length;
@@ -2898,6 +2903,119 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
         } finally {
             tracker.dispose();
             peerCh.close();
+        }
+    });
+
+    it('should reject out-of-range server screen IDs (>= 8), trigger SetDesktopSize normalization, and route KasmVideo rects by bounds', function () {
+        // 1. Multi-monitor helper normalization rejects > MAX_VIDEO_SCREEN_ID (7) and duplicates
+        expect(MAX_VIDEO_SCREEN_ID).to.equal(7);
+        expect(isValidVideoScreenId(0)).to.equal(true);
+        expect(isValidVideoScreenId(7)).to.equal(true);
+        expect(isValidVideoScreenId(8)).to.equal(false);
+        expect(isValidVideoScreenId(410529358)).to.equal(false);
+        expect(normalizeServerScreenId(410529358)).to.equal(null);
+        expect(sanitizeServerScreenIds([0, 410529358, 0x3b, 3, 3, -1, 8])).to.deep.equal([0, 3]);
+
+        // 2. Stale sessionStorage / constructor IDs >= 8 are discarded on load and on serverscreenschanged
+        window.sessionStorage.clear();
+        window.sessionStorage.setItem(UI.SAVED_SERVER_SCREENS_KEY, JSON.stringify({
+            primaryServerScreenId: 410529358,
+            knownServerScreenIds: [0, 410529358, 2]
+        }));
+        UI.savedServerScreens = { primaryServerScreenId: null, knownServerScreenIds: [] };
+        UI._loadSavedServerScreens();
+        expect(UI.savedServerScreens).to.deep.equal({
+            primaryServerScreenId: null,
+            knownServerScreenIds: [0, 2]
+        });
+
+        // 3. When Xvnc reports [0, 410529358], client rejects 410529358, detects layout mismatch, and requests [0, 1]
+        const primary = makePrimaryRFB(2508, 1404);
+        primary._resizeSession = true;
+        primary._supportsSetDesktopSize = false;
+        primary._updateConnectionState('connected');
+        primary._display.screens[0].serverScreenId = 0;
+
+        const sec = makeSecondaryRFB(2512, 1408);
+        sec.attachSecondaryDisplay(null);
+        primary._display.screens[1].serverScreenId = 410529358;
+
+        const setDesktopSizeSpy = sinon.spy(RFB.messages, 'setDesktopSize');
+        try {
+            const badId = 410529358;
+            const extBadIds = [
+                0x00, 0x00, 0x00, 0x01,
+                0x00, 0x00, 0x00, 0x00,
+                (5020 >> 8) & 0xff, 5020 & 0xff,
+                (1408 >> 8) & 0xff, 1408 & 0xff,
+                0xff, 0xff, 0xfe, 0xcc,
+                0x02, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, (2508 >> 8) & 0xff, 2508 & 0xff, (1404 >> 8) & 0xff, 1404 & 0xff, 0x00, 0x00, 0x00, 0x00,
+                (badId >>> 24) & 0xff, (badId >>> 16) & 0xff, (badId >>> 8) & 0xff, badId & 0xff, (2508 >> 8) & 0xff, 2508 & 0xff, 0x00, 0x00, (2512 >> 8) & 0xff, 2512 & 0xff, (1408 >> 8) & 0xff, 1408 & 0xff, 0x00, 0x00, 0x00, 0x00
+            ];
+            primary._sock._websocket._receiveData(new Uint8Array(extBadIds));
+
+            // 410529358 must NOT enter _knownServerScreenIds and _serverLayoutMatches must NOT skip SetDesktopSize!
+            expect(primary._knownServerScreenIds).to.deep.equal([0]);
+            expect(setDesktopSizeSpy.calledOnce).to.equal(true);
+            const normalizedSize = setDesktopSizeSpy.firstCall.args[1];
+            expect(normalizedSize.screens.map(s => s.serverScreenId)).to.deep.equal([0, 1]);
+            expect(primary._display.screens[1].serverReportedWidth).to.equal(2512);
+            expect(primary._display.screens[1].serverReportedHeight).to.equal(1408);
+        } finally {
+            setDesktopSizeSpy.restore();
+        }
+
+        // 4. Bounds-based KasmVideo routing rescues secondary frames stamped with screenId=0 and swapped IDs [1, 0]
+        const relayed = [];
+        const pushed = [];
+        let closedStale = false;
+        const displayStub = {
+            _screens: [
+                { x: 0, y: 0, serverWidth: 2508, serverHeight: 1404, serverReportedWidth: 2508, serverReportedHeight: 1404, x2: 2508, y2: 1404 },
+                {
+                    x: 2508, y: 0, serverWidth: 2512, serverHeight: 1408, serverReportedWidth: 2512, serverReportedHeight: 1408, x2: 5020, y2: 1408,
+                    encodedFramePort: { postMessage(msg) { relayed.push(msg); } }
+                }
+            ],
+            _rectScreenOverlapArea: Display.prototype._rectScreenOverlapArea,
+            _resolveVideoScreenIndex: Display.prototype._resolveVideoScreenIndex,
+            _processRectScreens: Display.prototype._processRectScreens,
+            enqueueVideoFrameRect: Display.prototype.enqueueVideoFrameRect,
+            videoFrameRect: Display.prototype.videoFrameRect,
+            _asyncRenderQPush(rect) { pushed.push(rect); }
+        };
+
+        const origVideoDecoder = globalThis.VideoDecoder;
+        const origEncodedChunk = globalThis.EncodedVideoChunk;
+        const decodedChunks = [];
+        globalThis.EncodedVideoChunk = class MockEncodedVideoChunk {
+            constructor(init) { Object.assign(this, init); }
+        };
+        globalThis.VideoDecoder = class MockVideoDecoder {
+            configure() {}
+            decode(chunk) { decodedChunks.push(chunk); }
+            close() {}
+        };
+        try {
+            const kv = new KasmVideoDecoder({ gop: 30, streamMode: encodings.pseudoEncodingStreamingModeAVC, _requestFullRefresh() {}, dispatchEvent() {} }, displayStub);
+            kv._decoders.set(1, { decoder: { close() { closedStale = true; } } });
+            kv._readData = () => [1, encodings.pseudoEncodingStreamingModeAVC, new Uint8Array([0, 0, 0, 1, 0x65])];
+
+            expect(kv._processVideoFrameRect(0, 1, 2508, 0, 2512, 1408, null, displayStub, 24, 90)).to.equal(true);
+            expect(closedStale).to.equal(true);
+            expect(relayed.length).to.equal(1);
+            expect(relayed[0].x).to.equal(0);
+            expect(relayed[0].y).to.equal(0);
+            expect(pushed[0].screenLocations).to.deep.equal([{ x: 0, y: 0, screenIndex: 1 }]);
+
+            expect(kv._processVideoFrameRect(1, 1, 0, 0, 2508, 1404, null, displayStub, 24, 91)).to.equal(true);
+            expect(relayed.length).to.equal(1);
+            expect(decodedChunks.length).to.equal(1);
+            expect(kv._timestampMap.get(1).screenId).to.equal(0);
+        } finally {
+            globalThis.VideoDecoder = origVideoDecoder;
+            globalThis.EncodedVideoChunk = origEncodedChunk;
         }
     });
 });

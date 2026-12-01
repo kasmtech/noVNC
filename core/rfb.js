@@ -17,7 +17,13 @@ import { clientToElement } from './util/element.js';
 import { setCapture } from './util/events.js';
 import EventTargetMixin from './util/eventtarget.js';
 import Display, { MAX_FB_DIMENSION } from "./display.js";
-import { deriveConnectionID, validateDesktopLayout } from './util/multi-monitor.js';
+import {
+    deriveConnectionID,
+    isValidVideoScreenId,
+    normalizeServerScreenId,
+    sanitizeServerScreenIds,
+    validateDesktopLayout,
+} from './util/multi-monitor.js';
 import Inflator from "./inflator.js";
 import Deflator from "./deflator.js";
 import Keyboard from "./input/keyboard.js";
@@ -121,12 +127,8 @@ export default class RFB extends EventTargetMixin {
             ? options.expectedSecondaryScreens
             : 0;
         this._serverScreenRects = [];
-        this._primaryServerScreenId = (typeof options.primaryServerScreenId === 'number' && Number.isFinite(options.primaryServerScreenId))
-            ? (options.primaryServerScreenId >>> 0)
-            : null;
-        this._knownServerScreenIds = Array.isArray(options.knownServerScreenIds)
-            ? options.knownServerScreenIds.filter(id => typeof id === 'number' && Number.isFinite(id)).map(id => id >>> 0)
-            : [];
+        this._primaryServerScreenId = normalizeServerScreenId(options.primaryServerScreenId);
+        this._knownServerScreenIds = sanitizeServerScreenIds(options.knownServerScreenIds);
         this._seededServerScreenIds = this._primaryServerScreenId !== null || this._knownServerScreenIds.length > 0;
         this._reattachWindowDone = false;
         this._serverResizeReassertCount = 0;
@@ -1812,7 +1814,7 @@ export default class RFB extends EventTargetMixin {
         const assignedFlags = new Array(size.screens.length).fill(null);
 
         if (size.screens.length > 0) {
-            if (typeof this._primaryServerScreenId === 'number') {
+            if (isValidVideoScreenId(this._primaryServerScreenId)) {
                 const pId = this._primaryServerScreenId >>> 0;
                 assignedIds[0] = pId;
                 usedIds.add(pId);
@@ -1821,7 +1823,7 @@ export default class RFB extends EventTargetMixin {
                     usedRectIdx.add(pRectIdx);
                     assignedFlags[0] = typeof rects[pRectIdx].flags === 'number' ? (rects[pRectIdx].flags >>> 0) : null;
                 }
-            } else if (rects.length > 0 && typeof rects[0].id === 'number') {
+            } else if (rects.length > 0 && isValidVideoScreenId(rects[0].id)) {
                 assignedIds[0] = rects[0].id >>> 0;
                 assignedFlags[0] = typeof rects[0].flags === 'number' ? (rects[0].flags >>> 0) : null;
                 usedRectIdx.add(0);
@@ -1831,7 +1833,7 @@ export default class RFB extends EventTargetMixin {
 
         for (let i = 1; i < size.screens.length; i++) {
             const s = size.screens[i];
-            if (typeof s.serverScreenId === 'number' && Number.isFinite(s.serverScreenId)) {
+            if (isValidVideoScreenId(s.serverScreenId)) {
                 const existingId = s.serverScreenId >>> 0;
                 const knownOrPresent = knownIds.includes(existingId) ||
                     rects.some(r => typeof r.id === 'number' && (r.id >>> 0) === existingId);
@@ -1851,7 +1853,7 @@ export default class RFB extends EventTargetMixin {
             if (assignedIds[i] !== null) continue;
             const s = size.screens[i];
             for (let r = 0; r < rects.length; r++) {
-                if (usedRectIdx.has(r) || typeof rects[r].id !== 'number') continue;
+                if (usedRectIdx.has(r) || !isValidVideoScreenId(rects[r].id)) continue;
                 const rId = rects[r].id >>> 0;
                 if (usedIds.has(rId)) continue;
                 if (rects[r].x === s.x && rects[r].y === s.y) {
@@ -1867,7 +1869,7 @@ export default class RFB extends EventTargetMixin {
         for (let i = 1; i < size.screens.length; i++) {
             if (assignedIds[i] !== null) continue;
             for (let r = 0; r < rects.length; r++) {
-                if (usedRectIdx.has(r) || typeof rects[r].id !== 'number') continue;
+                if (usedRectIdx.has(r) || !isValidVideoScreenId(rects[r].id)) continue;
                 const rId = rects[r].id >>> 0;
                 if (usedIds.has(rId)) continue;
                 assignedIds[i] = rId;
@@ -1881,6 +1883,7 @@ export default class RFB extends EventTargetMixin {
         for (let i = 1; i < size.screens.length; i++) {
             if (assignedIds[i] !== null) continue;
             for (const kId of knownIds) {
+                if (!isValidVideoScreenId(kId)) continue;
                 const id = kId >>> 0;
                 if (!usedIds.has(id)) {
                     assignedIds[i] = id;
@@ -5140,25 +5143,32 @@ export default class RFB extends EventTargetMixin {
         this._serverScreenRects = screenRects;
         if (this._seededServerScreenIds && screenRects.length > 0) {
             const sharesAnyId = screenRects.some(r =>
-                (this._primaryServerScreenId !== null && r.id === this._primaryServerScreenId) ||
-                this._knownServerScreenIds.includes(r.id)
+                isValidVideoScreenId(r.id) &&
+                ((this._primaryServerScreenId !== null && r.id === this._primaryServerScreenId) ||
+                this._knownServerScreenIds.includes(r.id))
             );
             if (!sharesAnyId) {
-                this._primaryServerScreenId = screenRects[0].id;
+                this._primaryServerScreenId = normalizeServerScreenId(screenRects[0].id);
                 this._knownServerScreenIds = [];
             }
             this._seededServerScreenIds = false;
         }
         for (let i = 0; i < screenRects.length; i++) {
-            if (!this._knownServerScreenIds.includes(screenRects[i].id)) {
-                this._knownServerScreenIds.push(screenRects[i].id);
+            const validId = normalizeServerScreenId(screenRects[i].id);
+            if (validId !== null && !this._knownServerScreenIds.includes(validId)) {
+                this._knownServerScreenIds.push(validId);
             }
         }
         if (this._primaryServerScreenId === null && screenRects.length > 0) {
-            this._primaryServerScreenId = screenRects[0].id;
+            this._primaryServerScreenId = normalizeServerScreenId(screenRects[0].id);
         }
+        const primaryScreen = this._display && this._display.screens && this._display.screens[0];
         const primaryRect = (typeof this._primaryServerScreenId === 'number' &&
-            screenRects.find(r => r.id === this._primaryServerScreenId)) || screenRects[0] || null;
+            screenRects.find(r => r.id === this._primaryServerScreenId)) ||
+            (primaryScreen && screenRects.find(r => r.x === primaryScreen.x && r.y === primaryScreen.y)) ||
+            screenRects.find(r => r.x === 0 && r.y === 0) ||
+            screenRects[0] ||
+            null;
         if (primaryRect) {
             this._screenIndex = 0;
             this._screenFlags = primaryRect.flags;

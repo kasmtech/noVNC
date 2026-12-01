@@ -1162,18 +1162,68 @@ export default class Display {
         }
     }
 
+    _rectScreenOverlapArea(screen, x, y, width, height) {
+        if (!screen) {
+            return 0;
+        }
+        const sx = screen.x || 0;
+        const sy = screen.y || 0;
+        const sw = (screen.serverReportedWidth > 0 ? screen.serverReportedWidth : 0) ||
+            screen.serverWidth ||
+            (screen.x2 > sx ? screen.x2 - sx : 0);
+        const sh = (screen.serverReportedHeight > 0 ? screen.serverReportedHeight : 0) ||
+            screen.serverHeight ||
+            (screen.y2 > sy ? screen.y2 - sy : 0);
+        if (sw <= 0 || sh <= 0 || width <= 0 || height <= 0) {
+            return 0;
+        }
+        const ix = Math.max(0, Math.min(sx + sw, x + width) - Math.max(sx, x));
+        const iy = Math.max(0, Math.min(sy + sh, y + height) - Math.max(sy, y));
+        return ix * iy;
+    }
+
+    /**
+     * Resolve the client _screens[] index for a KasmVideo rectangle.
+     * Prefers screenId when its screen bounds intersect the rect; otherwise
+     * selects the screen with maximum geometric overlap so swapped or collapsed
+     * server IDs still route video frames to the owning monitor.
+     */
+    _resolveVideoScreenIndex(screenId, x, y, width, height) {
+        if (this._screens.length <= 1) {
+            return this._screens[0] ? 0 : -1;
+        }
+        if (screenId >= 0 && screenId < this._screens.length &&
+            this._rectScreenOverlapArea(this._screens[screenId], x, y, width, height) > 0) {
+            return screenId;
+        }
+        let bestIdx = -1;
+        let bestArea = 0;
+        for (let i = 0; i < this._screens.length; i++) {
+            const area = this._rectScreenOverlapArea(this._screens[i], x, y, width, height);
+            if (area > bestArea) {
+                bestArea = area;
+                bestIdx = i;
+            }
+        }
+        if (bestIdx >= 0) {
+            return bestIdx;
+        }
+        return (screenId >= 0 && screenId < this._screens.length) ? screenId : -1;
+    }
+
     // Push a placeholder rect for a secondary video frame that was already forwarded
     // via encodedFramePort. The rect has a null frame so _pushAsyncFrame skips rendering,
     // but it still counts toward the frame's expected rect count so the primary doesn't stall.
     enqueueVideoFrameRect(screenId, frameId, x, y, width, height) {
+        const targetIdx = this._resolveVideoScreenIndex(screenId, x, y, width, height);
         const rect = {
             type: 'video_frame',
-            screenId,
+            screenId: targetIdx,
             frame: null,
             x, y, width, height,
             frame_id: frameId,
         };
-        if (screenId < this._screens.length) {
+        if (targetIdx >= 0 && targetIdx < this._screens.length) {
             this._processRectScreens(rect);
             this._asyncRenderQPush(rect);
         }
@@ -1188,9 +1238,10 @@ export default class Display {
             return false;
         }
 
+        const targetIdx = this._resolveVideoScreenIndex(screenId, x, y, width, height);
         const rect = {
             type: 'video_frame',
-            screenId,
+            screenId: targetIdx,
             frame,
             x,
             y,
@@ -1201,7 +1252,7 @@ export default class Display {
         // TODO: REMoVE
         // this.drawVideoFrame(frame, x, y, width, height);
 
-        if (rect.screenId < this._screens.length) {
+        if (rect.screenId >= 0 && rect.screenId < this._screens.length) {
             const routeStart = perfLogger.start('screenRouting');
             this._processRectScreens(rect);
             perfLogger.end('screenRouting', routeStart);
@@ -2192,18 +2243,17 @@ export default class Display {
         //find which screen this rect belongs to and adjust its x and y to be relative to the destination
         let indexes = [];
         if (rect.type === 'video_frame') {
-            const screen = this._screens[rect.screenId];
+            const targetIdx = this._resolveVideoScreenIndex(rect.screenId, rect.x, rect.y, rect.width, rect.height);
+            const screen = targetIdx >= 0 ? this._screens[targetIdx] : null;
             if (!screen) {
                 rect.screenLocations = [];
                 return;
             }
-            let screenPosition = {
-                x: 0 - (screen.x - rect.x), //rect.x - screen.x,
-                y: 0 - (screen.y - rect.y), //rect.y - screen.y,
-                screenIndex: rect.screenId
-            }
-
-            indexes.push(screenPosition);
+            indexes.push({
+                x: rect.x - screen.x,
+                y: rect.y - screen.y,
+                screenIndex: targetIdx
+            });
         } else {
             rect.inPrimary = false;
             rect.inSecondary = false;

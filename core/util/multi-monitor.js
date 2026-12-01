@@ -4,9 +4,36 @@
  * Licensed under MPL 2.0 (see LICENSE.txt)
  *
  * Pure helpers for multi-monitor connection IDs, Wayland local-to-global
- * window bounds normalization, 2D monitor arrangement compaction, and
- * SetDesktopSize layout validation.
+ * window bounds normalization, 2D monitor arrangement compaction,
+ * video-encoder screen ID validation, and SetDesktopSize layout validation.
  */
+
+// KasmVNC Xvnc's ScreenEncoderManager<8> only accepts screen IDs in 0..7;
+// larger RandR IDs trigger "Wrong layout id" and collapse streams onto slot 0.
+export const MAX_VIDEO_SCREEN_ID = 7;
+
+export function isValidVideoScreenId(id) {
+    return typeof id === 'number' && Number.isInteger(id) &&
+        id >= 0 && id <= MAX_VIDEO_SCREEN_ID;
+}
+
+export function normalizeServerScreenId(id) {
+    return isValidVideoScreenId(id) ? (id >>> 0) : null;
+}
+
+export function sanitizeServerScreenIds(ids) {
+    if (!Array.isArray(ids)) {
+        return [];
+    }
+    const out = [];
+    for (let i = 0; i < ids.length; i++) {
+        const id = normalizeServerScreenId(ids[i]);
+        if (id !== null && !out.includes(id)) {
+            out.push(id);
+        }
+    }
+    return out;
+}
 
 export function deriveConnectionID(href) {
     try {

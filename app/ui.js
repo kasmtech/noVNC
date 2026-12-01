@@ -39,6 +39,8 @@ import {
     normalizeWaylandRect,
     compactMonitorRects,
     computeMonitorBounds,
+    normalizeServerScreenId,
+    sanitizeServerScreenIds,
 } from '../core/util/multi-monitor.js';
 import { SecondaryPresenceTracker } from './secondary-presence.js';
 import _, { l10n } from './localization.js';
@@ -4004,12 +4006,8 @@ const UI = {
                 if (raw) {
                     const parsed = JSON.parse(raw);
                     if (parsed && typeof parsed === 'object') {
-                        const pId = (typeof parsed.primaryServerScreenId === 'number' && Number.isFinite(parsed.primaryServerScreenId))
-                            ? (parsed.primaryServerScreenId >>> 0)
-                            : null;
-                        const known = Array.isArray(parsed.knownServerScreenIds)
-                            ? parsed.knownServerScreenIds.filter(id => typeof id === 'number' && Number.isFinite(id)).map(id => id >>> 0)
-                            : [];
+                        const pId = normalizeServerScreenId(parsed.primaryServerScreenId);
+                        const known = sanitizeServerScreenIds(parsed.knownServerScreenIds);
                         UI.savedServerScreens = { primaryServerScreenId: pId, knownServerScreenIds: known };
                     }
                 }
@@ -4024,12 +4022,8 @@ const UI = {
         if (!detail) {
             return;
         }
-        const pId = (typeof detail.primaryServerScreenId === 'number' && Number.isFinite(detail.primaryServerScreenId))
-            ? (detail.primaryServerScreenId >>> 0)
-            : null;
-        const known = Array.isArray(detail.knownServerScreenIds)
-            ? detail.knownServerScreenIds.filter(id => typeof id === 'number' && Number.isFinite(id)).map(id => id >>> 0)
-            : [];
+        const pId = normalizeServerScreenId(detail.primaryServerScreenId);
+        const known = sanitizeServerScreenIds(detail.knownServerScreenIds);
         UI.savedServerScreens = { primaryServerScreenId: pId, knownServerScreenIds: known };
         try {
             if (typeof window !== 'undefined' && window.sessionStorage) {

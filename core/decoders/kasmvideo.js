@@ -162,16 +162,24 @@ export default class KasmVideoDecoder {
             return true;
         }
 
+        const resolvedIdx = typeof display._resolveVideoScreenIndex === 'function' ?
+            display._resolveVideoScreenIndex(screenId, x, y, width, height) : screenId;
+        const targetIdx = resolvedIdx >= 0 ? resolvedIdx : screenId;
+
         // Fast path: secondary screen with a direct MessagePort.
         // Transfer the raw encoded bytes (zero-copy ArrayBuffer) and skip local decode entirely.
-        if (screenId !== 0) {
-            const targetScreen = this._display._screens[screenId];
+        if (targetIdx > 0) {
+            const targetScreen = this._display._screens[targetIdx];
             if (targetScreen?.encodedFramePort) {
-                if (this._decoders.has(screenId)) {
-                    try { this._decoders.get(screenId).decoder.close(); } catch (e) {}
-                    this._decoders.delete(screenId);
+                if (this._decoders.has(targetIdx)) {
+                    try {
+                        this._decoders.get(targetIdx).decoder.close();
+                    } catch (e) {
+                        Log.Debug('Ignoring closed local decoder cleanup error:', e);
+                    }
+                    this._decoders.delete(targetIdx);
                 }
-                this._clearTimestampMapFrom(screenId, true);
+                this._clearTimestampMapFrom(targetIdx, true);
                 const buffer = dataArr.buffer.slice(
                     dataArr.byteOffset, dataArr.byteOffset + dataArr.byteLength);
                 // Translate from global VNC framebuffer coordinates to screen-local coordinates.
@@ -188,24 +196,24 @@ export default class KasmVideoDecoder {
                 // Push a null-frame placeholder so the primary's async queue rect count
                 // stays correct. Without this the primary frame never reaches its expected
                 // rect count and stalls, showing characters one keystroke late.
-                display.enqueueVideoFrameRect(screenId, frameId, x, y, width, height);
+                display.enqueueVideoFrameRect(targetIdx, frameId, x, y, width, height);
                 return true;
             }
         }
 
         let screen;
-        if (this._decoders.has(screenId)) {
-            screen = this._decoders.get(screenId);
+        if (this._decoders.has(targetIdx)) {
+            screen = this._decoders.get(targetIdx);
             if (screen.decoder.state === 'closed' && !this._decoderRecovery) {
                 this._decoderRecovery = true;
-                this._decoders.delete(screenId);
+                this._decoders.delete(targetIdx);
                 this._rfb._requestFullRefresh();
 
                 return true;
             }
         } else {
             screen = {
-                id: screenId,
+                id: targetIdx,
                 width: width,
                 height: height,
                 decoder: new VideoDecoder({
@@ -226,8 +234,8 @@ export default class KasmVideoDecoder {
                     }
                 })
             };
-            Log.Debug('Created new decoder for screen: ', screenId);
-            this._decoders.set(screenId, screen);
+            Log.Debug('Created new decoder for screen: ', targetIdx);
+            this._decoders.set(targetIdx, screen);
         }
 
         if (width !== screen.width || height !== screen.height) {
@@ -252,7 +260,7 @@ export default class KasmVideoDecoder {
         Log.Debug('Type ', vidChunk.type, ' timestamp: ', vidChunk.timestamp, ' bytelength ', vidChunk.byteLength);
 
         this._timestampMap.set(this._timestamp, {
-            screenId,
+            screenId: targetIdx,
             frameId,
             x,
             y,
@@ -270,7 +278,7 @@ export default class KasmVideoDecoder {
                 this._decoderRecovery = false;
             }
         } catch (e) {
-            Log.Error('DECODE FAILURE - Screen: ', screenId,
+            Log.Error('DECODE FAILURE - Screen: ', targetIdx,
                 'Key frame ', keyFrame, ' frame_id: ', frameId,
                 ' x: ', x, ' y: ', y, ' width: ', width, ' height: ', height,
                 ' codec: ', codec, ' codec_string: ', VIDEO_CODEC_NAMES[codec],

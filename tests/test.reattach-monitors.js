@@ -8,6 +8,10 @@ import {
     MAX_VIDEO_SCREEN_ID,
     deriveConnectionID,
     isValidVideoScreenId,
+    normalizeAntiAliasing,
+    normalizeBooleanSetting,
+    normalizeIntSetting,
+    normalizeResizeMode,
     normalizeServerScreenId,
     normalizeWaylandRect,
     compactMonitorRects,
@@ -3174,5 +3178,130 @@ describe('Multi-Monitor Disconnect, Auto-Reattach, and Layout Restoration', func
         const remainingDesired = UI._loadDesiredSecondaries();
         expect(remainingDesired.count).to.equal(1);
         expect(remainingDesired.windows.map(w => w.windowId)).to.deep.equal(['win-await-2']);
+    });
+
+    it('should propagate URL/session HiDPI, resize, and anti-aliasing settings to secondary windows, validate malformed inputs, and sync changes without looping', function () {
+        // 1. Direct helper validation checks
+        expect(normalizeBooleanSetting('false', true)).to.equal(false);
+        expect(normalizeBooleanSetting('0', true)).to.equal(false);
+        expect(normalizeBooleanSetting('true', false)).to.equal(true);
+        expect(normalizeAntiAliasing(null, 0)).to.equal(0);
+        expect(normalizeAntiAliasing('2', 0)).to.equal(2);
+        expect(normalizeAntiAliasing('bad', 0)).to.equal(0);
+        expect(normalizeIntSetting(null, 2, 0, 5)).to.equal(2);
+        expect(normalizeIntSetting('nan', 6, 0, 9)).to.equal(6);
+        expect(normalizeIntSetting('5', 2, 0, 5)).to.equal(5);
+        expect(normalizeResizeMode('scale', 'remote')).to.equal('scale');
+        expect(normalizeResizeMode('invalid', 'remote')).to.equal('remote');
+
+        // 2. Simulate user environment where localStorage has enable_hidpi='false', resize='scale', anti_aliasing unset (null),
+        //    while Primary is launched with ?path=vnc/websockify&resize=remote&enable_hidpi=true
+        window.localStorage.setItem('enable_hidpi', 'false');
+        window.localStorage.setItem('resize', 'scale');
+        window.localStorage.removeItem('anti_aliasing');
+        window.localStorage.removeItem('video_quality');
+        window.localStorage.removeItem('quality');
+        window.localStorage.removeItem('compression');
+        setTestSearch('?path=vnc/websockify&resize=remote&enable_hidpi=true');
+        UI.initSettings();
+
+        const pri = makePrimaryRFB(2508, 1344);
+        pri.enableHiDpi = true;
+        pri.resizeSession = true;
+        pri.antiAliasing = 0;
+        pri.videoQuality = 2;
+        UI.rfb = pri;
+
+        const secUrl = UI._buildSecondaryUrl('win-props-1', { left: 2560, top: 0, width: 2560, height: 1440 }, true);
+        const parsedSecUrl = new URL(secUrl);
+        expect(parsedSecUrl.searchParams.get('windowId')).to.equal('win-props-1');
+        expect(parsedSecUrl.searchParams.get('enable_hidpi')).to.equal('true');
+        expect(parsedSecUrl.searchParams.get('anti_aliasing')).to.equal('0');
+        expect(parsedSecUrl.searchParams.get('resize')).to.equal('remote');
+        expect(parsedSecUrl.searchParams.get('video_quality')).to.equal('2');
+
+        // 3. Secondary loads that URL while localStorage still has stale 'false'/'scale'/null -> must honor URL & avoid NaN
+        setTestSearch(parsedSecUrl.search);
+        ScreenUI.connect();
+        const sec = ScreenUI.rfb;
+        rfbs.push(sec);
+        expect(sec.enableHiDpi).to.equal(true);
+        expect(sec.antiAliasing).to.equal(0);
+        expect(sec.resizeSession).to.equal(true);
+        expect(sec.videoQuality).to.equal(2);
+        expect(Number.isNaN(sec.qualityLevel)).to.equal(false);
+        expect(Number.isNaN(sec.compressionLevel)).to.equal(false);
+        expect(sec.qualityLevel).to.equal(6);
+        expect(sec.compressionLevel).to.equal(2);
+
+        // Primary confirms Screen 2 registration and pushes applySettings (including antiAliasing at args[7])
+        clock.tick(10);
+        expect(pri._display.screens.length).to.equal(2);
+        expect(sec._display.screenIndex).to.equal(1);
+
+        // Pre-confirm resize queued on secondary flushes cleanly when screenRegistrationConfirmed arrives
+        sec._display.screens[0].screenIndex = 0;
+        sec._windowResize();
+        clock.tick(520);
+        expect(sec._pendingSecondaryResizeOnConfirm).to.equal(true);
+        let reattachSpy = sinon.spy(sec, '_registerSecondaryDisplay');
+        sec._handleControlMessage({
+            data: {
+                eventType: 'screenRegistrationConfirmed',
+                screenID: pri._display.screenID,
+                args: [sec._display.screenID, 1, 1920, 0]
+            }
+        });
+        expect(sec._pendingSecondaryResizeOnConfirm).to.equal(false);
+        expect(reattachSpy.calledOnce).to.equal(true);
+        reattachSpy.restore();
+
+        // Toggling antiAliasing on Primary syncs to Secondary without causing an infinite reattach loop
+        let secReattachCount = 0;
+        const origRegisterSec = sec._registerSecondaryDisplay;
+        sec._registerSecondaryDisplay = function (...args) {
+            secReattachCount++;
+            return origRegisterSec.apply(this, args);
+        };
+        try {
+            pri.antiAliasing = 2;
+            pri.updateConnectionSettings();
+            clock.tick(10);
+            expect(sec.antiAliasing).to.equal(2);
+            expect(secReattachCount).to.equal(0);
+        } finally {
+            sec._registerSecondaryDisplay = origRegisterSec;
+        }
+
+        // 4. Secondary without URL override converges to Primary's active settings on register,
+        //    and coerces 'false'/malformed localStorage values safely when Primary also has HiDPI disabled
+        ScreenUI.disconnect(true);
+        window.localStorage.setItem('enable_hidpi', 'false');
+        window.localStorage.setItem('anti_aliasing', 'garbage');
+        window.localStorage.setItem('resize', 'invalid-mode');
+        setTestSearch('?windowId=win-props-2');
+        ScreenUI.connect();
+        const secSynced = ScreenUI.rfb;
+        rfbs.push(secSynced);
+        expect(secSynced.enableHiDpi).to.equal(true);
+        expect(secSynced.antiAliasing).to.equal(2);
+
+        ScreenUI.disconnect(true);
+        pri.enableHiDpi = false;
+        pri.antiAliasing = 0;
+        pri.updateConnectionSettings();
+        UI.initSetting('enable_hidpi', 'false');
+        UI.initSetting('anti_aliasing', 'garbage');
+        UI.initSetting('resize', 'invalid-mode');
+        setTestSearch('?windowId=win-props-3');
+        ScreenUI.connect();
+        const secFallback = ScreenUI.rfb;
+        rfbs.push(secFallback);
+        expect(secFallback.enableHiDpi).to.equal(false);
+        expect(secFallback.antiAliasing).to.equal(0);
+        expect(secFallback.resizeSession).to.equal(true);
+        ScreenUI.applyResizeMode();
+        expect(secFallback.enableHiDpi).to.equal(false);
+        expect(secFallback.antiAliasing).to.equal(0);
     });
 });

@@ -36,6 +36,10 @@ import "regenerator-runtime/runtime";
 import * as Log from '../core/util/logging.js';
 import {
     deriveConnectionID,
+    normalizeAntiAliasing,
+    normalizeBooleanSetting,
+    normalizeIntSetting,
+    normalizeResizeMode,
     normalizeWaylandRect,
     compactMonitorRects,
     computeMonitorBounds,
@@ -2000,7 +2004,7 @@ const UI = {
 
     setConnectionQualityValues() {
         UI.rfb.qualityLevel = parseInt(UI.getSetting('quality'));
-        UI.rfb.antiAliasing = parseInt(UI.getSetting('anti_aliasing'));
+        UI.rfb.antiAliasing = normalizeAntiAliasing(UI.getSetting('anti_aliasing'), 0);
         UI.rfb.dynamicQualityMin = parseInt(UI.getSetting('dynamic_quality_min'));
         UI.rfb.dynamicQualityMax = parseInt(UI.getSetting('dynamic_quality_max'));
         UI.rfb.jpegVideoQuality = parseInt(UI.getSetting('jpeg_video_quality'));
@@ -2020,9 +2024,9 @@ const UI = {
         UI.rfb.frameRate = parseInt(UI.getSetting(framerateSettingName));
         Log.Info(`setConnectionQualityValues: streamMode=${UI.rfb.streamMode}, isImageMode=${isImageMode}, reading from '${framerateSettingName}', frameRate=${UI.rfb.frameRate}`);
 
-        UI.rfb.enableWebP = UI.getSetting('enable_webp');
-        UI.rfb.videoQuality = parseInt(UI.getSetting('video_quality'));
-        UI.rfb.enableHiDpi = UI.getSetting('enable_hidpi');
+        UI.rfb.enableWebP = normalizeBooleanSetting(UI.getSetting('enable_webp'), true);
+        UI.rfb.videoQuality = normalizeIntSetting(UI.getSetting('video_quality'), 2, 0, 5);
+        UI.rfb.enableHiDpi = normalizeBooleanSetting(UI.getSetting('enable_hidpi'), false);
         UI.rfb.threading = UI.getSetting('enable_threading');
         if (UI.getSetting('enable_latency_stats') || UI.enhancedMetrics) {
             UI.rfb.enableInputLatencyMeasurement(true);
@@ -2903,9 +2907,9 @@ const UI = {
         UI.rfb.scaleViewport = resize_setting === 'scale';
         UI.rfb.resizeSession = resize_setting === 'remote';
         UI.rfb.idleDisconnect = UI.getSetting('idle_disconnect');
-        UI.rfb.videoQuality = UI.getSetting('video_quality');
-        UI.rfb.enableWebP = UI.getSetting('enable_webp');
-        UI.rfb.enableHiDpi = UI.getSetting('enable_hidpi');
+        UI.rfb.videoQuality = normalizeIntSetting(UI.getSetting('video_quality'), 2, 0, 5);
+        UI.rfb.enableWebP = normalizeBooleanSetting(UI.getSetting('enable_webp'), true);
+        UI.rfb.enableHiDpi = normalizeBooleanSetting(UI.getSetting('enable_hidpi'), false);
         UI.rfb.threading = UI.getSetting('enable_threading');
         if (UI.getSetting('enable_latency_stats')) {
             UI.rfb.enableInputLatencyMeasurement(true);
@@ -3819,24 +3823,80 @@ const UI = {
         });
     },
 
+    _readConfiguredSettingForSecondary(name) {
+        const q = WebUtil.getConfigVar(name);
+        if (q !== null) {
+            return q;
+        }
+        const raw = WebUtil.readSetting(name);
+        return (typeof raw !== 'undefined' && raw !== null) ? raw : null;
+    },
+
     _buildSecondaryUrl(windowId, targetBounds, autoConnect = false) {
         const basePath = window.location.pathname.replace(/[^/]*$/, '');
-        let url = `${window.location.protocol}//${window.location.host}${basePath}screen.html?windowId=${windowId}`;
+        const params = new URLSearchParams();
+        params.set('windowId', windowId);
         if (targetBounds && Number.isFinite(targetBounds.left) && Number.isFinite(targetBounds.top)) {
             const targetLeft = Math.round(targetBounds.left);
             const targetTop = Math.round(targetBounds.top);
             const targetWidth = Math.max(320, Math.round(targetBounds.width || 800));
             const targetHeight = Math.max(240, Math.round(targetBounds.height || 600));
-            url += `&targetLeft=${targetLeft}&targetTop=${targetTop}&targetWidth=${targetWidth}&targetHeight=${targetHeight}`;
+            params.set('targetLeft', String(targetLeft));
+            params.set('targetTop', String(targetTop));
+            params.set('targetWidth', String(targetWidth));
+            params.set('targetHeight', String(targetHeight));
         }
         if (autoConnect) {
-            url += '&autoConnect=1';
+            params.set('autoConnect', '1');
         }
         const scope = UI._getSessionScope();
         if (scope) {
-            url += `&sessionScope=${encodeURIComponent(scope)}`;
+            params.set('sessionScope', scope);
         }
-        return url;
+
+        const rfb = UI.rfb;
+        const hiDpiRaw = rfb ? rfb.enableHiDpi : UI._readConfiguredSettingForSecondary('enable_hidpi');
+        if (hiDpiRaw !== null && typeof hiDpiRaw !== 'undefined') {
+            params.set('enable_hidpi', String(normalizeBooleanSetting(hiDpiRaw, false)));
+        }
+
+        const aaRaw = (rfb && typeof rfb.antiAliasing !== 'undefined')
+            ? rfb.antiAliasing
+            : UI._readConfiguredSettingForSecondary('anti_aliasing');
+        if (aaRaw !== null && typeof aaRaw !== 'undefined') {
+            params.set('anti_aliasing', String(normalizeAntiAliasing(aaRaw, 0)));
+        }
+
+        const resizeRaw = rfb
+            ? (rfb.resizeSession ? 'remote' : (rfb.scaleViewport ? 'scale' : 'off'))
+            : UI._readConfiguredSettingForSecondary('resize');
+        if (resizeRaw !== null && typeof resizeRaw !== 'undefined') {
+            params.set('resize', normalizeResizeMode(resizeRaw, 'remote'));
+        }
+
+        const renderModeRaw = (rfb && typeof rfb._videoRenderingMode === 'string' && rfb._videoRenderingMode.trim() !== '')
+            ? rfb._videoRenderingMode
+            : UI._readConfiguredSettingForSecondary('video_rendering_mode');
+        if (typeof renderModeRaw === 'string' && renderModeRaw.trim() !== '') {
+            params.set('video_rendering_mode', renderModeRaw.trim());
+        }
+
+        const vqRaw = (rfb && typeof rfb.videoQuality !== 'undefined')
+            ? rfb.videoQuality
+            : UI._readConfiguredSettingForSecondary('video_quality');
+        const vq = normalizeIntSetting(vqRaw, null, 0, 5);
+        if (vq !== null) {
+            params.set('video_quality', String(vq));
+        }
+
+        const webpRaw = (rfb && typeof rfb.enableWebP === 'boolean')
+            ? rfb.enableWebP
+            : UI._readConfiguredSettingForSecondary('enable_webp');
+        if (webpRaw !== null && typeof webpRaw !== 'undefined') {
+            params.set('enable_webp', String(normalizeBooleanSetting(webpRaw, true)));
+        }
+
+        return `${window.location.protocol}//${window.location.host}${basePath}screen.html?${params.toString()}`;
     },
 
     _boundsAreUsableForSecondary(bounds, screenDetails) {
@@ -4711,11 +4771,7 @@ const UI = {
 
     enableHiDpi() {
         if (UI.rfb) {
-            if (UI.getSetting('enable_hidpi')) {
-                UI.rfb.enableHiDpi = true;
-            } else {
-                UI.rfb.enableHiDpi = false;
-            }
+            UI.rfb.enableHiDpi = normalizeBooleanSetting(UI.getSetting('enable_hidpi'), false);
             UI.applyResizeMode();
         }
     },

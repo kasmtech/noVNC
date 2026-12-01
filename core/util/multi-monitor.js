@@ -268,3 +268,88 @@ export function validateDesktopLayout(size, maxDimension = 8192) {
     }
     return true;
 }
+
+/**
+ * Coerce a boolean setting value (including "true"/"false"/"1"/"0"/"yes"/"no" strings)
+ * without treating non-empty falsy strings like "false" as truthy.
+ * @param {*} value
+ * @param {boolean} [fallback=false]
+ * @returns {boolean}
+ */
+export function normalizeBooleanSetting(value, fallback = false) {
+    if (typeof value === 'boolean') {
+        return value;
+    }
+    if (typeof value === 'number') {
+        return Number.isFinite(value) ? value !== 0 : Boolean(fallback);
+    }
+    if (typeof value === 'string') {
+        const normalized = value.trim().toLowerCase();
+        if (normalized === 'true' || normalized === '1' || normalized === 'yes') {
+            return true;
+        }
+        if (normalized === 'false' || normalized === '0' || normalized === 'no') {
+            return false;
+        }
+        return Boolean(fallback);
+    }
+    return Boolean(fallback);
+}
+
+/**
+ * Normalize an anti-aliasing mode (0 = auto, 1 = smooth, 2 = crisp).
+ * @param {*} value
+ * @param {number} [fallback=0]
+ * @returns {number}
+ */
+export function normalizeAntiAliasing(value, fallback = 0) {
+    const safeFallback = (fallback === 1 || fallback === 2) ? fallback : 0;
+    if (typeof value === 'number') {
+        return (value === 0 || value === 1 || value === 2) ? value : safeFallback;
+    }
+    if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (trimmed === '0' || trimmed === '1' || trimmed === '2') {
+            return Number(trimmed);
+        }
+    }
+    return safeFallback;
+}
+
+/**
+ * Parse and validate an integer setting, returning fallback when missing, NaN, or out of range.
+ * @param {*} value
+ * @param {number|null} fallback
+ * @param {number} [min=-Infinity]
+ * @param {number} [max=Infinity]
+ * @returns {number|null}
+ */
+export function normalizeIntSetting(value, fallback, min = Number.NEGATIVE_INFINITY, max = Number.POSITIVE_INFINITY) {
+    if (value === null || typeof value === 'undefined' || typeof value === 'boolean') {
+        return fallback;
+    }
+    if (typeof value === 'string' && value.trim() === '') {
+        return fallback;
+    }
+    const parsed = Number(value);
+    if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
+        return fallback;
+    }
+    return parsed;
+}
+
+/**
+ * Normalize resize mode setting ('off' | 'scale' | 'remote').
+ * @param {*} value
+ * @param {string} [fallback='remote']
+ * @returns {string}
+ */
+export function normalizeResizeMode(value, fallback = 'remote') {
+    if (typeof value === 'string') {
+        const normalized = value.trim().toLowerCase();
+        if (normalized === 'off' || normalized === 'scale' || normalized === 'remote') {
+            return normalized;
+        }
+    }
+    return (fallback === 'off' || fallback === 'scale' || fallback === 'remote') ? fallback : 'remote';
+}

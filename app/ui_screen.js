@@ -4,7 +4,14 @@ import { isTouchDevice, isSafari, hasScrollbarGutter, dragThreshold, supportsBin
     from '../core/util/browser.js';
 import { MouseButtonMapper, XVNC_BUTTONS } from "../core/mousebuttonmapper.js";
 import * as Log from '../core/util/logging.js';
-import { deriveConnectionID, normalizeWaylandRect } from '../core/util/multi-monitor.js';
+import {
+    deriveConnectionID,
+    normalizeAntiAliasing,
+    normalizeBooleanSetting,
+    normalizeIntSetting,
+    normalizeResizeMode,
+    normalizeWaylandRect,
+} from '../core/util/multi-monitor.js';
 import {showNotification} from "../core/util/notifications";
 
 const UI = {
@@ -280,18 +287,22 @@ const UI = {
     },
 
     getSetting(name, isBool, default_value) {
-        let val = WebUtil.readSetting(name);
-        if ((val === 'undefined' || val === null) && default_value !== 'undefined' && default_value !== null) {
+        let val = WebUtil.getConfigVar(name);
+        if (val === null) {
+            val = WebUtil.readSetting(name);
+        }
+        if ((typeof val === 'undefined' || val === 'undefined' || val === null) &&
+            typeof default_value !== 'undefined' && default_value !== 'undefined' && default_value !== null) {
             val = default_value;
         }
-        if (typeof val !== 'undefined' && val !== null && isBool) {
-            if (val.toString().toLowerCase() in {'0': 1, 'no': 1, 'false': 1}) {
-                val = false;
-            } else {
-                val = true;
-            }
+        if (isBool) {
+            return normalizeBooleanSetting(val, Boolean(default_value));
         }
         return val;
+    },
+
+    _getIntSetting(name, default_value, min = Number.NEGATIVE_INFINITY, max = Number.POSITIVE_INFINITY) {
+        return normalizeIntSetting(UI.getSetting(name, false, default_value), default_value, min, max);
     },
 
     connect(reattach = false) {
@@ -404,15 +415,19 @@ const UI = {
         }
 
         if (!UI.rfb) {
+            const rawRenderMode = UI.getSetting('video_rendering_mode', false, 'canvas2d');
+            const renderMode = (typeof rawRenderMode === 'string' && rawRenderMode.trim() !== '')
+                ? rawRenderMode.trim()
+                : 'canvas2d';
             UI.rfb = new RFB(document.getElementById('noVNC_container'),
                              document.getElementById('noVNC_keyboardinput'),
                              "", //URL
                              {
-                                 shared: UI.getSetting('shared', true),
-                                 repeaterID: UI.getSetting('repeaterID', false),
+                                 shared: UI.getSetting('shared', true, true),
+                                 repeaterID: UI.getSetting('repeaterID', false, ''),
                                  credentials: { password: null },
                                  hiDpi: UI.getSetting('enable_hidpi', true, false),
-                                 videoRenderingMode: UI.getSetting('video_rendering_mode'),
+                                 videoRenderingMode: renderMode,
                                  sessionScope: UI._getSessionScope(),
                              },
                              null,
@@ -425,29 +440,36 @@ const UI = {
         //TODO: add support for forced static resolution for multiple monitors
         //UI.rfb.forcedResolutionX = UI.getSetting('forced_resolution_x', false);
         //UI.rfb.forcedResolutionY = UI.getSetting('forced_resolution_y', false);
-        const resize_setting = UI.getSetting('resize', false, 'remote');
+        const resize_setting = normalizeResizeMode(UI.getSetting('resize', false, 'remote'), 'remote');
         UI.rfb.clipViewport = resize_setting !== 'off';
         UI.rfb.scaleViewport = resize_setting === 'scale';
         UI.rfb.resizeSession = resize_setting === 'remote';
-        UI.rfb.qualityLevel = parseInt(UI.getSetting('quality'));
-        UI.rfb.dynamicQualityMin = parseInt(UI.getSetting('dynamic_quality_min'));
-        UI.rfb.dynamicQualityMax = parseInt(UI.getSetting('dynamic_quality_max'));
-        UI.rfb.jpegVideoQuality = parseInt(UI.getSetting('jpeg_video_quality'));
-        UI.rfb.webpVideoQuality = parseInt(UI.getSetting('webp_video_quality'));
-        UI.rfb.videoArea = parseInt(UI.getSetting('video_area'));
-        UI.rfb.videoTime = parseInt(UI.getSetting('video_time'));
-        UI.rfb.videoOutTime = parseInt(UI.getSetting('video_out_time'));
-        UI.rfb.videoScaling = parseInt(UI.getSetting('video_scaling'));
-        UI.rfb.treatLossless = parseInt(UI.getSetting('treat_lossless'));
-        UI.rfb.maxVideoResolutionX = parseInt(UI.getSetting('max_video_resolution_x'));
-        UI.rfb.maxVideoResolutionY = parseInt(UI.getSetting('max_video_resolution_y'));
-        UI.rfb.frameRate = parseInt(UI.getSetting('framerate'));
-        UI.rfb.compressionLevel = parseInt(UI.getSetting('compression'));
-        UI.rfb.showDotCursor = UI.getSetting('show_dot', true);
-        UI.rfb.idleDisconnect = UI.getSetting('idle_disconnect');
-        UI.rfb.pointerRelative = UI.getSetting('pointer_relative');
-        UI.rfb.videoQuality = parseInt(UI.getSetting('video_quality'));
-        UI.rfb.antiAliasing = UI.getSetting('anti_aliasing');
+        UI.rfb.qualityLevel = UI._getIntSetting('quality', 6, 0, 9);
+        UI.rfb.dynamicQualityMin = UI._getIntSetting('dynamic_quality_min', 3, 0, 9);
+        UI.rfb.dynamicQualityMax = UI._getIntSetting('dynamic_quality_max', 9, 0, 9);
+        UI.rfb.jpegVideoQuality = UI._getIntSetting('jpeg_video_quality', 5, 0, 9);
+        UI.rfb.webpVideoQuality = UI._getIntSetting('webp_video_quality', 5, 0, 9);
+        UI.rfb.videoArea = UI._getIntSetting('video_area', 65, 1, 100);
+        UI.rfb.videoTime = UI._getIntSetting('video_time', 5, 0);
+        UI.rfb.videoOutTime = UI._getIntSetting('video_out_time', 3, 0);
+        UI.rfb.videoScaling = UI._getIntSetting('video_scaling', 2, 0);
+        UI.rfb.treatLossless = UI._getIntSetting('treat_lossless', 7, 0, 9);
+        UI.rfb.maxVideoResolutionX = UI._getIntSetting('max_video_resolution_x', 960, 1);
+        UI.rfb.maxVideoResolutionY = UI._getIntSetting('max_video_resolution_y', 540, 1);
+        const frameRate = UI._getIntSetting('framerate', null, 1);
+        if (frameRate !== null) {
+            UI.rfb.frameRate = frameRate;
+        }
+        UI.rfb.compressionLevel = UI._getIntSetting('compression', 2, 0, 9);
+        UI.rfb.showDotCursor = UI.getSetting('show_dot', true, false);
+        const idleDisconnect = UI._getIntSetting('idle_disconnect', null, 0);
+        if (idleDisconnect !== null) {
+            UI.rfb.idleDisconnect = idleDisconnect;
+        }
+        UI.rfb.pointerRelative = UI.getSetting('pointer_relative', true, false);
+        UI.rfb.videoQuality = UI._getIntSetting('video_quality', 2, 0, 5);
+        UI.rfb.antiAliasing = normalizeAntiAliasing(UI.getSetting('anti_aliasing', false, 0), 0);
+        UI.rfb.enableWebP = UI.getSetting('enable_webp', true, true);
         UI.rfb.clipboardUp = UI.getSetting('clipboard_up', true, true);
         UI.rfb.clipboardDown = UI.getSetting('clipboard_down', true, true);
         let seamlessClip = UI.getSetting('clipboard_seamless', true, true);
@@ -732,14 +754,18 @@ const UI = {
      // Apply remote resizing or local scaling
      applyResizeMode() {
         if (!UI.rfb) return;
-        const resize_setting = UI.getSetting('resize');
+        const resize_setting = normalizeResizeMode(UI.getSetting('resize', false, 'remote'), 'remote');
         UI.rfb.clipViewport = resize_setting !== 'off';
         UI.rfb.scaleViewport = resize_setting === 'scale';
-        UI.rfb.resizeSession = resize_setting === 'remote' || UI.rfb.forcedResolutionX && UI.rfb.forcedResolutionY;
-        UI.rfb.idleDisconnect = UI.getSetting('idle_disconnect');
-        UI.rfb.videoQuality = UI.getSetting('video_quality');
-        UI.rfb.enableWebP = UI.getSetting('enable_webp');
-        UI.rfb.enableHiDpi = UI.getSetting('enable_hidpi');
+        UI.rfb.resizeSession = resize_setting === 'remote' || !!(UI.rfb.forcedResolutionX && UI.rfb.forcedResolutionY);
+        const idleDisconnect = UI._getIntSetting('idle_disconnect', null, 0);
+        if (idleDisconnect !== null) {
+            UI.rfb.idleDisconnect = idleDisconnect;
+        }
+        UI.rfb.videoQuality = UI._getIntSetting('video_quality', 2, 0, 5);
+        UI.rfb.enableWebP = UI.getSetting('enable_webp', true, true);
+        UI.rfb.enableHiDpi = UI.getSetting('enable_hidpi', true, false);
+        UI.rfb.antiAliasing = normalizeAntiAliasing(UI.getSetting('anti_aliasing', false, 0), 0);
     },
 
 }

@@ -23,7 +23,11 @@ import { perfLogger } from './util/performance-logger.js';
 export const MAX_FB_DIMENSION = 8192;
 
 export function clampDimension(value) {
-    return Math.min(Math.max(0, Math.floor(value)), MAX_FB_DIMENSION);
+    const num = Number(value);
+    if (!Number.isFinite(num)) {
+        return 0;
+    }
+    return Math.min(Math.max(0, Math.floor(num)), MAX_FB_DIMENSION);
 }
 
 export default class Display {
@@ -847,7 +851,7 @@ export default class Display {
 
     viewportChangeSize(width, height) {
         const awaitingSecondaryReattach = !!(this._rfb && this._rfb._expectedSecondaryScreens > 0);
-        if ((!this._clipViewport && this._screens.length === 1 && !awaitingSecondaryReattach) ||
+        if ((this._isPrimaryDisplay !== false && !this._clipViewport && this._screens.length === 1 && !awaitingSecondaryReattach) ||
             typeof(width) === "undefined" ||
             typeof(height) === "undefined") {
 

@@ -71,7 +71,7 @@ const base64ToBuffer = (b64) => {
     return bytes;
 };
 
-const KASM_SSH_AGENT_EXTENSION_ID = "cjkohjfgidilbllbjkdhpoeonjanpomo";
+const KASM_SSH_AGENT_EXTENSION_ID = "obhhhhhfhnmfoonndahjcjpkndkeompc";
 
 // Forwards one ssh_agent_forward call to the client's real browser extension
 // (kasm-device-extension), which routes it to the native host's

@@ -1363,6 +1363,20 @@ describe('Display fractional-DPR scaling helpers and integration', function () {
             expect(displayStub._screens[2].serverReportedWidth).to.equal(1280);
             expect(displayStub._screens[2].serverScreenId).to.equal(2);
 
+            // Preserve pre-existing _rfb._primaryServerScreenId across single-screen report and collapsed multi-screen drops
+            displayStub._rfb = { _primaryServerScreenId: 2 };
+            displayStub._screens = [
+                { screenID: 's0', screenIndex: 0, x: 0, y: 0, serverWidth: 2508, serverHeight: 1404, serverScreenId: 2, serverReportedWidth: 0, serverReportedHeight: 0 }
+            ];
+            displayStub.applyServerScreenRects([{ id: 3, x: 0, y: 0, width: 2508, height: 1404 }]);
+            expect(displayStub._rfb._primaryServerScreenId).to.equal(2);
+
+            displayStub._screens.push({ screenID: 's1', screenIndex: 1, x: 2508, y: 0, serverWidth: 2512, serverHeight: 1408, serverScreenId: 3, serverReportedWidth: 0, serverReportedHeight: 0 });
+            displayStub.applyServerScreenRects([{ id: 3, x: 0, y: 0, width: 2508, height: 1404 }]);
+            expect(displayStub._screens[0].serverScreenId).to.equal(2);
+            expect(displayStub._rfb._primaryServerScreenId).to.equal(2);
+            delete displayStub._rfb;
+
             // resolveConfirmedPrimaryScreenSize with raw rects & stale single-screen primaryServerScreenId=0 (Repro C)
             expect(resolveConfirmedPrimaryScreenSize({
                 screens: [

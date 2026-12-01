@@ -432,9 +432,13 @@ export default class Display {
             if (singleRect) {
                 this._screens[0].serverScreenRect = { ...singleRect };
                 if (typeof singleRect.id === 'number') {
-                    this._screens[0].serverScreenId = singleRect.id >>> 0;
-                    if (this._rfb) {
-                        this._rfb._primaryServerScreenId = this._screens[0].serverScreenId;
+                    const rid = singleRect.id >>> 0;
+                    if (this._rfb && this._rfb._primaryServerScreenId == null) {
+                        this._rfb._primaryServerScreenId = rid;
+                    }
+                    if (!this._rfb || this._rfb._primaryServerScreenId == null ||
+                        this._rfb._primaryServerScreenId === rid) {
+                        this._screens[0].serverScreenId = rid;
                     }
                 }
                 this.applyServerResolution(singleRect.width, singleRect.height, this._screens[0].screenIndex);
@@ -485,6 +489,7 @@ export default class Display {
             }
         }
         const claimed = new Set();
+        const assignedIds = new Set();
         for (let z = 0; z < this._screens.length; z++) {
             const screen = this._screens[z];
             const expectedId = typeof screen.screenIndex === 'number' ? screen.screenIndex : z;
@@ -556,11 +561,20 @@ export default class Display {
                 const matched = this._serverScreenRects[matchIdx];
                 if (matched) {
                     screen.serverScreenRect = { ...matched };
-                    if (typeof matched.id === 'number' &&
-                        (sameCount || typeof screen.serverScreenId === 'number')) {
-                        screen.serverScreenId = matched.id >>> 0;
-                        if (z === 0 && this._rfb) {
-                            this._rfb._primaryServerScreenId = screen.serverScreenId;
+                    if (typeof matched.id === 'number') {
+                        const matchedId = matched.id >>> 0;
+                        const canAssign = sameCount
+                            ? !assignedIds.has(matchedId)
+                            : (typeof screen.serverScreenId !== 'number' &&
+                                !this._screens.some((other, idx) => idx !== z &&
+                                    typeof other.serverScreenId === 'number' &&
+                                    (other.serverScreenId >>> 0) === matchedId));
+                        if (canAssign) {
+                            screen.serverScreenId = matchedId;
+                            assignedIds.add(matchedId);
+                            if (z === 0 && this._rfb && this._rfb._primaryServerScreenId == null) {
+                                this._rfb._primaryServerScreenId = screen.serverScreenId;
+                            }
                         }
                     }
                     this.applyServerResolution(matched.width, matched.height, screen.screenIndex);

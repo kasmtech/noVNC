@@ -164,7 +164,10 @@ export default class KasmVideoDecoder {
 
         const resolvedIdx = typeof display._resolveVideoScreenIndex === 'function' ?
             display._resolveVideoScreenIndex(screenId, x, y, width, height) : screenId;
-        const targetIdx = resolvedIdx >= 0 ? resolvedIdx : screenId;
+        if (resolvedIdx < 0) {
+            return true;
+        }
+        const targetIdx = resolvedIdx;
 
         // Fast path: secondary screen with a direct MessagePort.
         // Transfer the raw encoded bytes (zero-copy ArrayBuffer) and skip local decode entirely.
@@ -346,7 +349,7 @@ export default class KasmVideoDecoder {
     resetScreensFrom(minScreenId = 1) {
         for (const [id, entry] of Array.from(this._decoders.entries())) {
             if (id >= minScreenId) {
-                try { entry.decoder.close(); } catch (e) {}
+                try { entry.decoder.close(); } catch (e) { /* ignore closed decoder */ }
                 this._decoders.delete(id);
             }
         }
@@ -355,7 +358,7 @@ export default class KasmVideoDecoder {
 
     dispose() {
         for (let screen of this._decoders.values()) {
-            try { screen.decoder.close(); } catch (e) {}
+            try { screen.decoder.close(); } catch (e) { /* ignore closed decoder */ }
         }
         this._decoders.clear();
         this._timestampMap.clear();

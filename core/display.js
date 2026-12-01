@@ -7,6 +7,8 @@
  * See README.md for usage and integration instructions.
  */
 
+/* global EncodedVideoChunk */
+
 import * as Log from './util/logging.js';
 import Base64 from "./base64.js";
 import { toSigned32bit } from './util/int.js';
@@ -551,27 +553,27 @@ export default class Display {
 
         if (screenIdx > 0) {
             //existing screen, update
-            const existing_screen = this._screens[screenIdx];
-            const rawX = (preservePosition && typeof x === 'number' && Number.isFinite(x)) ? x : existing_screen.x;
-            const rawY = (preservePosition && typeof y === 'number' && Number.isFinite(y)) ? y : existing_screen.y;
+            const existingScreen = this._screens[screenIdx];
+            const rawX = (preservePosition && typeof x === 'number' && Number.isFinite(x)) ? x : existingScreen.x;
+            const rawY = (preservePosition && typeof y === 'number' && Number.isFinite(y)) ? y : existingScreen.y;
             const resolved = this._resolveNonOverlappingPos(rawX, rawY, serverWidth, serverHeight, screenIdx);
             const nextX = resolved.x;
             const nextY = resolved.y;
-            if (existing_screen.serverHeight !== serverHeight || existing_screen.serverWidth !== serverWidth || existing_screen.width !== width || existing_screen.height !== height
-                || existing_screen.containerHeight !== containerHeight || existing_screen.containerWidth !== containerWidth || existing_screen.scale !== scale || existing_screen.pixelRatio !== pixelRatio ||
-                existing_screen.x !== nextX || existing_screen.y !== nextY) {
-                existing_screen.width = width;
-                existing_screen.height = height;
-                existing_screen.containerHeight = containerHeight;
-                existing_screen.containerWidth = containerWidth;
-                existing_screen.pixelRatio = pixelRatio;
-                existing_screen.scale = scale;
-                existing_screen.serverWidth = serverWidth;
-                existing_screen.serverHeight = serverHeight;
-                existing_screen.x = nextX;
-                existing_screen.y = nextY;
-                existing_screen.x2 = existing_screen.x + existing_screen.serverWidth;
-                existing_screen.y2 = existing_screen.y + existing_screen.serverHeight;
+            if (existingScreen.serverHeight !== serverHeight || existingScreen.serverWidth !== serverWidth || existingScreen.width !== width || existingScreen.height !== height
+                || existingScreen.containerHeight !== containerHeight || existingScreen.containerWidth !== containerWidth || existingScreen.scale !== scale || existingScreen.pixelRatio !== pixelRatio ||
+                existingScreen.x !== nextX || existingScreen.y !== nextY) {
+                existingScreen.width = width;
+                existingScreen.height = height;
+                existingScreen.containerHeight = containerHeight;
+                existingScreen.containerWidth = containerWidth;
+                existingScreen.pixelRatio = pixelRatio;
+                existingScreen.scale = scale;
+                existingScreen.serverWidth = serverWidth;
+                existingScreen.serverHeight = serverHeight;
+                existingScreen.x = nextX;
+                existingScreen.y = nextY;
+                existingScreen.x2 = existingScreen.x + existingScreen.serverWidth;
+                existingScreen.y2 = existingScreen.y + existingScreen.serverHeight;
                 return true;
             }
         } else {
@@ -613,7 +615,7 @@ export default class Display {
                 posY = resolved.y;
             }
 
-            const new_screen = {
+            const newScreen = {
                 screenID: screenID,
                 screenIndex: this.screens.length,
                 width: width, //client
@@ -635,7 +637,7 @@ export default class Display {
                 y2: posY + serverHeight
             };
 
-            this._screens.push(new_screen);
+            this._screens.push(newScreen);
             if (this._screens.length === 2 && primaryS0 && primaryS0.serverWidth > 0 && primaryS0.serverHeight > 0) {
                 this.viewportChangeSize(primaryS0.serverWidth, primaryS0.serverHeight);
                 if (this._rfb._scaleViewport) {
@@ -651,7 +653,7 @@ export default class Display {
                 this._portRelayWorker.port.onmessage = (e) => {
                     if (this._disposed) {
                         if (e.data && e.data.port) {
-                            try { e.data.port.close(); } catch (err) {}
+                            try { e.data.port.close(); } catch (err) { /* ignore closed port */ }
                         }
                         return;
                     }
@@ -660,7 +662,7 @@ export default class Display {
                         const screen = this._screens[idx];
                         if (screen && (!e.data.screenID || screen.screenID === e.data.screenID)) {
                             if (screen.encodedFramePort && screen.encodedFramePort !== e.data.port) {
-                                try { screen.encodedFramePort.close(); } catch (err) {}
+                                try { screen.encodedFramePort.close(); } catch (err) { /* ignore closed port */ }
                             }
                             screen.encodedFramePort = e.data.port;
                             screen.encodedFramePort.onmessage = (ev) => {
@@ -679,31 +681,32 @@ export default class Display {
                                 this._rfb._requestFullRefresh();
                             }
                         } else if (e.data.port) {
-                            try { e.data.port.close(); } catch (err) {}
+                            try { e.data.port.close(); } catch (err) { /* ignore stale port */ }
                         }
                     }
                 };
             }
             this._portRelayWorker.port.postMessage({
                 type: 'primary_ready',
-                screenIndex: new_screen.screenIndex,
+                screenIndex: newScreen.screenIndex,
                 screenID
             });
 
-            if (new_screen.channel) {
+            if (newScreen.channel) {
                 if (windowId) {
                     UI.registeredWindows.set(screenID, windowId);
                 }
-                new_screen.channel.postMessage({
+                newScreen.channel.postMessage({
                     eventType: "registered",
-                    screenIndex: new_screen.screenIndex,
-                    x: new_screen.x,
-                    y: new_screen.y
+                    screenIndex: newScreen.screenIndex,
+                    x: newScreen.x,
+                    y: newScreen.y
                 });
-            } else
+            } else {
                 Log.Debug(`Channel not found for screenId ${screenID}`);
+            }
 
-            return new_screen.screenIndex;
+            return newScreen.screenIndex;
         }
 
         return false;
@@ -719,8 +722,8 @@ export default class Display {
                     //flush all rects on target screen
                     this._flushRectsScreen(i);
                     removedServerScreenId = this._screens[i].serverScreenId;
-                    try { this._screens[i].channel?.close(); } catch (err) {}
-                    try { this._screens[i].encodedFramePort?.close(); } catch (err) {}
+                    try { this._screens[i].channel?.close(); } catch (err) { /* ignore channel close */ }
+                    try { this._screens[i].encodedFramePort?.close(); } catch (err) { /* ignore port close */ }
                     this._portRelayWorker?.port.postMessage({ type: 'cleanup', screenIndex: i, screenID });
                     const windowId = UI.registeredWindows.get(screenID);
                     if (windowId) {
@@ -785,7 +788,7 @@ export default class Display {
             for (let i=1; i<this._screens.length; i++) {
                 this.screens[i].screenIndex = i;
                 if (i > 0) {
-                    try { this._screens[i].encodedFramePort?.close(); } catch (err) {}
+                    try { this._screens[i].encodedFramePort?.close(); } catch (err) { /* ignore port close */ }
                     this._screens[i].encodedFramePort = null;
                     this._portRelayWorker?.port.postMessage({ type: 'cleanup', screenID: this._screens[i].screenID });
                     this._portRelayWorker?.port.postMessage({ type: 'primary_ready', screenIndex: i, screenID: this._screens[i].screenID });
@@ -986,9 +989,9 @@ export default class Display {
         if (Array.isArray(this._syncFrameQueue)) {
             for (const rect of this._syncFrameQueue) {
                 if ((rect.type === 'vid' || rect.type === 'bitmap') && rect.img && typeof rect.img.close === 'function') {
-                    try { rect.img.close(); } catch (err) {}
+                    try { rect.img.close(); } catch (err) { /* ignore disposed image */ }
                 } else if (rect.type === 'video_frame' && rect.frame && typeof rect.frame.close === 'function') {
-                    try { rect.frame.close(); } catch (err) {}
+                    try { rect.frame.close(); } catch (err) { /* ignore closed frame */ }
                 }
             }
             this._syncFrameQueue = [];
@@ -998,12 +1001,12 @@ export default class Display {
             if (!this._isPrimaryDisplay && this._boundHandleSecondaryDisplayMessage) {
                 this._broadcastChannel.removeEventListener('message', this._boundHandleSecondaryDisplayMessage);
             }
-            try { this._broadcastChannel.close(); } catch (err) {}
+            try { this._broadcastChannel.close(); } catch (err) { /* ignore channel close */ }
             this._broadcastChannel = null;
         }
 
         if (this._encodedFramePort) {
-            try { this._encodedFramePort.close(); } catch (err) {}
+            try { this._encodedFramePort.close(); } catch (err) { /* ignore port close */ }
             this._encodedFramePort = null;
         }
 
@@ -1013,8 +1016,8 @@ export default class Display {
                     type: 'cleanup',
                     screenID: this._screenID
                 });
-            } catch (err) {}
-            try { this._relayWorker.port.close(); } catch (err) {}
+            } catch (err) { /* ignore worker post failure */ }
+            try { this._relayWorker.port.close(); } catch (err) { /* ignore port close */ }
             this._relayWorker = null;
         }
 
@@ -1026,21 +1029,21 @@ export default class Display {
                         screenIndex: i,
                         screenID: this._screens[i].screenID
                     });
-                } catch (err) {}
+                } catch (err) { /* ignore worker post failure */ }
             }
-            try { this._portRelayWorker.port.close(); } catch (err) {}
+            try { this._portRelayWorker.port.close(); } catch (err) { /* ignore port close */ }
             this._portRelayWorker = null;
         }
 
         if (this._localDecoder) {
-            try { this._localDecoder.close(); } catch (err) {}
+            try { this._localDecoder.close(); } catch (err) { /* ignore closed decoder */ }
             this._localDecoder = null;
         }
         this._localDecoderMeta.clear();
 
         for (let i = 0; i < this._screens.length; i++) {
-            try { this._screens[i].channel?.close(); } catch (err) {}
-            try { this._screens[i].encodedFramePort?.close(); } catch (err) {}
+            try { this._screens[i].channel?.close(); } catch (err) { /* ignore channel close */ }
+            try { this._screens[i].encodedFramePort?.close(); } catch (err) { /* ignore port close */ }
             this._screens[i].channel = null;
             this._screens[i].encodedFramePort = null;
         }
@@ -1096,7 +1099,7 @@ export default class Display {
         imageDecoder.close();
         if (that._disposed) {
             if (chunk && chunk.image && typeof chunk.image.close === 'function') {
-                try { chunk.image.close(); } catch (err) {}
+                try { chunk.image.close(); } catch (err) { /* ignore closed image */ }
             }
             return;
         }
@@ -1134,7 +1137,7 @@ export default class Display {
 
                 createImageBitmap(blob).then((bitmapImg) => {
                     if (this._disposed) {
-                        try { bitmapImg.close(); } catch (err) {}
+                        try { bitmapImg.close(); } catch (err) { /* ignore closed bitmap */ }
                         return;
                     }
                     rect.type = 'bitmap';
@@ -1168,11 +1171,16 @@ export default class Display {
         }
         const sx = screen.x || 0;
         const sy = screen.y || 0;
-        const sw = (screen.serverReportedWidth > 0 ? screen.serverReportedWidth : 0) ||
-            screen.serverWidth ||
+        const preferReported = !(this._rfb && this._rfb._resizeSession);
+        const primaryW = preferReported ? screen.serverReportedWidth : screen.serverWidth;
+        const fallbackW = preferReported ? screen.serverWidth : screen.serverReportedWidth;
+        const primaryH = preferReported ? screen.serverReportedHeight : screen.serverHeight;
+        const fallbackH = preferReported ? screen.serverHeight : screen.serverReportedHeight;
+        const sw = (primaryW > 0 ? primaryW : 0) ||
+            (fallbackW > 0 ? fallbackW : 0) ||
             (screen.x2 > sx ? screen.x2 - sx : 0);
-        const sh = (screen.serverReportedHeight > 0 ? screen.serverReportedHeight : 0) ||
-            screen.serverHeight ||
+        const sh = (primaryH > 0 ? primaryH : 0) ||
+            (fallbackH > 0 ? fallbackH : 0) ||
             (screen.y2 > sy ? screen.y2 - sy : 0);
         if (sw <= 0 || sh <= 0 || width <= 0 || height <= 0) {
             return 0;
@@ -1184,23 +1192,28 @@ export default class Display {
 
     /**
      * Resolve the client _screens[] index for a KasmVideo rectangle.
-     * Prefers screenId when its screen bounds intersect the rect; otherwise
-     * selects the screen with maximum geometric overlap so swapped or collapsed
-     * server IDs still route video frames to the owning monitor.
+     * Selects the screen with maximum geometric overlap (breaking ties in favor of
+     * screenId) so swapped or collapsed server IDs still route video frames to the
+     * owning monitor without misrouting 1px straddles or closed-secondary frames.
      */
     _resolveVideoScreenIndex(screenId, x, y, width, height) {
         if (this._screens.length <= 1) {
-            return this._screens[0] ? 0 : -1;
-        }
-        if (screenId >= 0 && screenId < this._screens.length &&
-            this._rectScreenOverlapArea(this._screens[screenId], x, y, width, height) > 0) {
-            return screenId;
+            const s0 = this._screens[0];
+            if (!s0) {
+                return -1;
+            }
+            if (screenId === 0 || this._rectScreenOverlapArea(s0, x, y, width, height) > 0) {
+                return 0;
+            }
+            const hasBounds = (s0.serverWidth > 0 || s0.serverReportedWidth > 0) &&
+                (s0.serverHeight > 0 || s0.serverReportedHeight > 0);
+            return hasBounds ? -1 : 0;
         }
         let bestIdx = -1;
         let bestArea = 0;
         for (let i = 0; i < this._screens.length; i++) {
             const area = this._rectScreenOverlapArea(this._screens[i], x, y, width, height);
-            if (area > bestArea) {
+            if (area > bestArea || (area > 0 && area === bestArea && i === screenId)) {
                 bestArea = area;
                 bestIdx = i;
             }
@@ -1219,6 +1232,7 @@ export default class Display {
         const rect = {
             type: 'video_frame',
             screenId: targetIdx,
+            _screenResolved: true,
             frame: null,
             x, y, width, height,
             frame_id: frameId,
@@ -1242,6 +1256,7 @@ export default class Display {
         const rect = {
             type: 'video_frame',
             screenId: targetIdx,
+            _screenResolved: true,
             frame,
             x,
             y,
@@ -1296,13 +1311,13 @@ export default class Display {
 
         if (rect.inPrimary) {
             let imageBmpPromise = createImageBitmap(img);
-            imageBmpPromise.then(function (bitmap) {
+            imageBmpPromise.then((bitmap) => {
                 if (this._disposed || !this._renderer) {
-                    try { bitmap.close(); } catch (err) {}
+                    try { bitmap.close(); } catch (err) { /* ignore closed bitmap */ }
                     return;
                 }
                 this._renderer.transparentOverlayImg = bitmap;
-            }.bind(this));
+            });
         }
 
         if (this._renderer) {
@@ -1382,14 +1397,14 @@ export default class Display {
 
     drawVideoFrame(videoFrame, x, y, width, height) {
         if (!this._renderer) {
-            try { videoFrame?.close?.(); } catch (e) {}
+            try { videoFrame?.close?.(); } catch (e) { /* ignore closed frame */ }
             return;
         }
         try {
             this._renderer.drawVideoFrame(videoFrame, x, y, width, height);
         } catch (error) {
             Log.Error('Invalid video frame received. ', error);
-            try { videoFrame?.close?.(); } catch (e) {}
+            try { videoFrame?.close?.(); } catch (e) { /* ignore closed frame */ }
         }
     }
 
@@ -1442,8 +1457,9 @@ export default class Display {
 
     // ===== PRIVATE METHODS =====
     _handleSecondaryDisplayMessage(event) {
-        if (this._isPrimaryDisplay || this._disposed || !event.data)
+        if (this._isPrimaryDisplay || this._disposed || !event.data) {
             return;
+        }
 
         switch (event.data.eventType) {
             case 'rect':
@@ -1465,14 +1481,14 @@ export default class Display {
                             this._renderer.transparentOverlayRect = rect;
                         }
                         let imageBmpPromise = createImageBitmap(rect.arr);
-                        imageBmpPromise.then(function (img) {
+                        imageBmpPromise.then((img) => {
                             if (this._disposed || !this._renderer) {
-                                try { img.close(); } catch (err) {}
+                                try { img.close(); } catch (err) { /* ignore closed image */ }
                                 return;
                             }
                             this._renderer.transparentOverlayImg = img;
                             this._renderer.drawTransparentOverlayImg();
-                        }.bind(this));
+                        });
                         break;
                 }
                 this._syncFrameQueue.push(rect);
@@ -1502,7 +1518,7 @@ export default class Display {
                     if (typeof prevScreenIndex === 'number' &&
                         prevScreenIndex !== screenIndex) {
                         if (this._localDecoder) {
-                            try { this._localDecoder.close(); } catch (err) {}
+                            try { this._localDecoder.close(); } catch (err) { /* ignore closed decoder */ }
                             this._localDecoder = null;
                             this._localDecoderMeta.clear();
                             this._localDecoderNeedKey = true;
@@ -1519,7 +1535,7 @@ export default class Display {
                     }
                     // Connect to SharedWorker to receive direct MessagePort from primary
                     if (this._encodedFramePort) {
-                        try { this._encodedFramePort.close(); } catch (err) {}
+                        try { this._encodedFramePort.close(); } catch (err) { /* ignore closed port */ }
                         this._encodedFramePort = null;
                     }
                     if (!this._relayWorker) {
@@ -1529,7 +1545,7 @@ export default class Display {
                         this._relayWorker.port.onmessage = (e) => {
                             if (this._disposed) {
                                 if (e.data && e.data.port) {
-                                    try { e.data.port.close(); } catch (err) {}
+                                    try { e.data.port.close(); } catch (err) { /* ignore closed port */ }
                                 }
                                 return;
                             }
@@ -1537,12 +1553,12 @@ export default class Display {
                                 if ((e.data.screenID && e.data.screenID !== this._screenID) ||
                                     (typeof e.data.screenIndex === 'number' && e.data.screenIndex !== this._screens[0].screenIndex)) {
                                     if (e.data.port) {
-                                        try { e.data.port.close(); } catch (err) {}
+                                        try { e.data.port.close(); } catch (err) { /* ignore stale port */ }
                                     }
                                     return;
                                 }
                                 if (this._encodedFramePort && this._encodedFramePort !== e.data.port) {
-                                    try { this._encodedFramePort.close(); } catch (err) {}
+                                    try { this._encodedFramePort.close(); } catch (err) { /* ignore closed port */ }
                                 }
                                 this._encodedFramePort = e.data.port;
                                 this._encodedFramePort.start();
@@ -1635,7 +1651,7 @@ export default class Display {
                     const loc = rect.screenLocations[y];
                     if (loc.screenIndex === screenIndex) {
                         if (rect.type === 'video_frame' && rect.screenId === screenIndex && rect.frame) {
-                            try { rect.frame.close(); } catch (err) {}
+                            try { rect.frame.close(); } catch (err) { /* ignore closed frame */ }
                             rect.frame = null;
                         }
                         rect.screenLocations.splice(y, 1);
@@ -1954,7 +1970,7 @@ export default class Display {
                                         const frameRef = a.frame;
                                         createImageBitmap(frameRef).then((bitmap) => {
                                             perfLogger.end('imageBitmapCreate', bitmapStart);
-                                            try { frameRef.close(); } catch (err) {}
+                                            try { frameRef.close(); } catch (err) { /* ignore closed frame */ }
 
                                             if (this._disposed || this._screens[screenLocation.screenIndex] !== targetScreen || !targetScreen.channel) {
                                                 bitmap.close();
@@ -1980,7 +1996,7 @@ export default class Display {
                                             Log.Debug(`[PRIMARY] ImageBitmap posted to secondary screen ${screenLocation.screenIndex}`);
                                         }).catch((error) => {
                                             perfLogger.end('imageBitmapCreate', bitmapStart);
-                                            try { frameRef.close(); } catch (err) {}
+                                            try { frameRef.close(); } catch (err) { /* ignore closed frame */ }
                                             Log.Error(`[PRIMARY] Failed to create ImageBitmap from VideoFrame: ${error.message}`);
                                         });
                                     } else {
@@ -2173,14 +2189,14 @@ export default class Display {
                 return;
 
             if (this._localDecoder) {
-                try { this._localDecoder.close(); } catch (err) {}
+                try { this._localDecoder.close(); } catch (err) { /* ignore closed decoder */ }
                 this._localDecoderMeta.clear();
             }
             this._localDecoder = new VideoDecoder({
                 output: (frame) => {
                     if (this._disposed || !this._renderer) {
                         this._localDecoderMeta.delete(frame.timestamp);
-                        try { frame.close(); } catch (err) {}
+                        try { frame.close(); } catch (err) { /* ignore closed frame */ }
                         return;
                     }
                     const meta = this._localDecoderMeta.get(frame.timestamp);
@@ -2211,7 +2227,7 @@ export default class Display {
                 this._configureLocalDecoder(codec, width, height, streamMode);
             } catch (err) {
                 Log.Error('Secondary VideoDecoder configure error:', err);
-                try { this._localDecoder.close(); } catch (closeErr) {}
+                try { this._localDecoder.close(); } catch (closeErr) { /* ignore closed decoder */ }
                 this._localDecoder = null;
                 this._localDecoderMeta.clear();
                 return;
@@ -2243,7 +2259,9 @@ export default class Display {
         //find which screen this rect belongs to and adjust its x and y to be relative to the destination
         let indexes = [];
         if (rect.type === 'video_frame') {
-            const targetIdx = this._resolveVideoScreenIndex(rect.screenId, rect.x, rect.y, rect.width, rect.height);
+            const targetIdx = rect._screenResolved ? rect.screenId :
+                this._resolveVideoScreenIndex(rect.screenId, rect.x, rect.y, rect.width, rect.height);
+            delete rect._screenResolved;
             const screen = targetIdx >= 0 ? this._screens[targetIdx] : null;
             if (!screen) {
                 rect.screenLocations = [];

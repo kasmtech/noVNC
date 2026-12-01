@@ -143,7 +143,10 @@ const UI = {
                     UI._removeWindowFromDesiredSecondaries(winId);
                     if (UI.rfb && !UI._restoringMonitorLayout &&
                         !UI._presence.hasPendingTransitions()) {
-                        UI._saveDesiredSecondariesFromPlan(UI.rfb.getScreenPlan(), UI.savedMonitorLayout);
+                        const plan = UI.rfb.getScreenPlan();
+                        if (!UI._isAwaitingSecondaryScreens(plan)) {
+                            UI._saveDesiredSecondariesFromPlan(plan, UI.savedMonitorLayout);
+                        }
                     }
                 },
                 onPruneNeeded: () => UI._pruneSavedMonitorLayout(),
@@ -2096,6 +2099,7 @@ const UI = {
         let prunedClosedWindow = false;
         for (const [windowId, win] of Array.from(UI.displayWindows.entries())) {
             if (windowId !== 'primary' && (!win || win.closed)) {
+                UI._presence.markRegistered(windowId);
                 UI.displayWindows.delete(windowId);
                 UI.windowTargetBounds.delete(windowId);
                 UI._presence.deleteProbed(windowId);
@@ -2170,22 +2174,22 @@ const UI = {
         const expectedSecondaryScreens = Math.max(openSecondaryCount, savedSecondaryCount);
         UI.showControlInput('noVNC_displays_button')
         UI.rfb = new RFB(document.getElementById('noVNC_container'),
-                        document.getElementById('noVNC_keyboardinput'),
-                        url,
-                        {
-                            shared: UI.getSetting('shared'),
-                            repeaterID: UI.getSetting('repeaterID'),
-                            credentials: { password: password },
-                            videoRenderingMode: UI.getSetting('video_rendering_mode'),
-                            lastActiveAt: UI.kasmSessionLastActiveAt,
-                            preserveLastActiveAtOnConnect: UI.kasmSessionLastActiveAt !== null,
-                            expectedSecondaryScreens,
-                            primaryServerScreenId: UI.savedServerScreens.primaryServerScreenId,
-                            knownServerScreenIds: UI.savedServerScreens.knownServerScreenIds,
-                            sessionScope: UI._getSessionScope(),
-                        },
-                        UI.codecDetector?.getSupportedCodecIds(),
-                        true );
+                         document.getElementById('noVNC_keyboardinput'),
+                         url,
+                         {
+                             shared: UI.getSetting('shared'),
+                             repeaterID: UI.getSetting('repeaterID'),
+                             credentials: { password: password },
+                             videoRenderingMode: UI.getSetting('video_rendering_mode'),
+                             lastActiveAt: UI.kasmSessionLastActiveAt,
+                             preserveLastActiveAtOnConnect: UI.kasmSessionLastActiveAt !== null,
+                             expectedSecondaryScreens,
+                             primaryServerScreenId: UI.savedServerScreens.primaryServerScreenId,
+                             knownServerScreenIds: UI.savedServerScreens.knownServerScreenIds,
+                             sessionScope: UI._getSessionScope(),
+                         },
+                         UI.codecDetector?.getSupportedCodecIds(),
+                         true );
         UI.rfb.addEventListener("connect", UI.connectFinished);
         UI.rfb.addEventListener("badencoding", (e) => {
             Log.Warn("Reconnecting due to encoding error or corrupted frame...");
@@ -3057,7 +3061,7 @@ const UI = {
             }
             seenIds.add(winId);
             let winScreen = null;
-            try { winScreen = win.screen || null; } catch (e) {}
+            try { winScreen = win.screen || null; } catch (e) { /* ignore cross-origin window */ }
             const tb = UI.windowTargetBounds.get(winId);
             let rect = UI._getWindowRect(win, winScreen);
             if (tb) {
@@ -3068,7 +3072,7 @@ const UI = {
                     const wsLeft = winScreen ? (winScreen.left ?? winScreen.availLeft ?? 0) : 0;
                     const wsTop = winScreen ? (winScreen.top ?? winScreen.availTop ?? 0) : 0;
                     rawZero = (rl === 0 && rt === 0 && wsLeft === 0 && wsTop === 0 && (tb.left !== 0 || tb.top !== 0));
-                } catch (e) {}
+                } catch (e) { /* ignore cross-origin window */ }
                 if (!rect || rawZero) {
                     rect = {
                         left: tb.left,
@@ -3281,11 +3285,11 @@ const UI = {
         }
         const windowId = uuidv4();
         const autoPlacementEl = document.getElementById('noVNC_auto_placement');
-        const auto_placement = autoPlacementEl ? autoPlacementEl.checked : true;
+        const autoPlacement = autoPlacementEl ? autoPlacementEl.checked : true;
 
         let details = UI.screenDetails;
         let didAwaitPermission = false;
-        if (auto_placement && !details && 'getScreenDetails' in window &&
+        if (autoPlacement && !details && 'getScreenDetails' in window &&
             window.screen && window.screen.isExtended) {
             if (UI._windowManagementPermissionState === 'denied') {
                 UI.showStatus('Allow the browser Window Management permission for this site to move new displays to other monitors automatically.', 'info', 4000);
@@ -3295,8 +3299,8 @@ const UI = {
             }
         }
 
-        const bounds = UI._selectSecondaryWindowBounds(auto_placement ? details : null);
-        let new_display_url = UI._buildSecondaryUrl(windowId, auto_placement ? bounds : null);
+        const bounds = UI._selectSecondaryWindowBounds(autoPlacement ? details : null);
+        const newDisplayUrl = UI._buildSecondaryUrl(windowId, autoPlacement ? bounds : null);
         let features = 'popup=yes';
         if (bounds) {
             const left = Math.round(bounds.left);
@@ -3306,8 +3310,8 @@ const UI = {
             features = `popup=yes,left=${left},top=${top},width=${width},height=${height}`;
         }
 
-        Log.Debug(`Opening a secondary display ${new_display_url} (${features})`);
-        let newdisplay = window.open(new_display_url, '_blank', features);
+        Log.Debug(`Opening a secondary display ${newDisplayUrl} (${features})`);
+        const newdisplay = window.open(newDisplayUrl, '_blank', features);
         if (newdisplay) {
             UI.displayWindows.set(windowId, newdisplay);
             if (bounds) {
@@ -3357,13 +3361,13 @@ const UI = {
         let deepCopyMonitors = JSON.parse(JSON.stringify(monitors))
         UI.sortedMonitors = deepCopyMonitors.sort((a, b) => {
             if (a.y >= b.y + (b.h / 2)) {
-                return 1
+                return 1;
             }
             if (b.y >= a.y + (a.h / 2)) {
-                return -1
+                return -1;
             }
-            return  a.x - b.x
-        })
+            return a.x - b.x;
+        });
 
     },
 
@@ -3436,18 +3440,18 @@ const UI = {
             monitors[i].isDragging = false
         }
         if (!UI.rfb) {
-            UI.draw()
-            return
+            UI.draw();
+            return;
         }
         monitors.sort((a, b) => {
             if (a.y >= b.y + (b.h / 2)) {
-                return 1
+                return 1;
             }
             if (b.y >= a.y + (a.h / 2)) {
-                return -1
+                return -1;
             }
-            return a.x - b.x
-        })
+            return a.x - b.x;
+        });
         UI.recenter()
         UI.draw()
     },
@@ -3599,7 +3603,7 @@ const UI = {
             } else {
                 window.sessionStorage.setItem(UI.BLOCKED_DESIRED_KEY, JSON.stringify(data));
             }
-        } catch (e) {}
+        } catch (e) { /* ignore storage unavailable */ }
     },
 
     _loadBlockedDesiredSecondaries() {
@@ -3687,7 +3691,7 @@ const UI = {
             } else {
                 window.localStorage.setItem(key, JSON.stringify(data));
             }
-        } catch (e) {}
+        } catch (e) { /* ignore storage unavailable */ }
     },
 
     _removeWindowFromDesiredSecondaries(windowId) {
@@ -3754,7 +3758,7 @@ const UI = {
             liveWindowIds.add(windowId);
             const win = UI.displayWindows.get(windowId);
             let winScreen = null;
-            try { winScreen = win ? win.screen : null; } catch (e) {}
+            try { winScreen = win ? win.screen : null; } catch (e) { /* ignore cross-origin window */ }
             const liveRect = (win && !win.closed) ? UI._getWindowRect(win, winScreen) : null;
             const targetBounds = liveRect ||
                 UI.windowTargetBounds.get(windowId) ||
@@ -5206,7 +5210,7 @@ const UI = {
             rawX = dx < 0 ? (anchor.x - secScreen.serverWidth) : (anchor.x + anchor.serverWidth);
             const minOverlapY = Math.min(1, anchor.serverHeight, secScreen.serverHeight);
             rawY = Math.max(anchor.y - secScreen.serverHeight + minOverlapY,
-                Math.min(anchor.y + anchor.serverHeight - minOverlapY, desiredY));
+                            Math.min(anchor.y + anchor.serverHeight - minOverlapY, desiredY));
         } else {
             const desiredX = Math.abs(dx) < pWidth * 0.5
                 ? primaryScreen.x
@@ -5228,7 +5232,7 @@ const UI = {
             rawY = dy < 0 ? (anchor.y - secScreen.serverHeight) : (anchor.y + anchor.serverHeight);
             const minOverlapX = Math.min(1, anchor.serverWidth, secScreen.serverWidth);
             rawX = Math.max(anchor.x - secScreen.serverWidth + minOverlapX,
-                Math.min(anchor.x + anchor.serverWidth - minOverlapX, desiredX));
+                            Math.min(anchor.x + anchor.serverWidth - minOverlapX, desiredX));
         }
         const secRect = {
             screen: secScreen,
@@ -5256,6 +5260,15 @@ const UI = {
                 screenPlan.screens[i].y -= minY;
             }
         }
+    },
+
+    _isAwaitingSecondaryScreens(screenPlan) {
+        if (!UI.rfb || !screenPlan || !Array.isArray(screenPlan.screens)) {
+            return false;
+        }
+        return (UI.rfb._expectedSecondaryScreens > 0 &&
+            (screenPlan.screens.length - 1) < UI.rfb._expectedSecondaryScreens) ||
+            screenPlan.screens.length < UI.savedMonitorLayout.size;
     },
 
     screenRegistered(e) {
@@ -5296,10 +5309,7 @@ const UI = {
                 ((detail && !detail.unregistered &&
                   (detail.reattach || (detail.windowId && UI.savedMonitorLayout.has(detail.windowId)))) ||
                  isEmptyRefresh);
-            const stillAwaitingMore =
-                (UI.rfb._expectedSecondaryScreens > 0 &&
-                    (screenPlan.screens.length - 1) < UI.rfb._expectedSecondaryScreens) ||
-                screenPlan.screens.length < UI.savedMonitorLayout.size;
+            const stillAwaitingMore = UI._isAwaitingSecondaryScreens(screenPlan);
             if (hasSavedForDetail && UI._hasSavedLayoutForPlan(screenPlan)) {
                 const allSaved = UI._applySavedMonitorLayout(screenPlan);
                 const contiguous = UI._isMonitorLayoutContiguous(screenPlan);

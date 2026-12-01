@@ -147,7 +147,7 @@ export default class WebRTCController {
             this._webrtcLayerObserver = null;
         }
         if (this._webrtcLayer) {
-            try { this._webrtcLayer.remove(); } catch (e) {}
+            try { this._webrtcLayer.remove(); } catch (e) { /* ignore detached layer */ }
             this._webrtcLayer = null;
         }
     }

@@ -41,7 +41,7 @@ const UI = {
                     return scope;
                 }
             }
-        } catch (e) {}
+        } catch (e) { /* ignore invalid location */ }
         return UI._cachedSessionScope || null;
     },
 
@@ -68,7 +68,7 @@ const UI = {
                     return id;
                 }
             }
-        } catch (e) {}
+        } catch (e) { /* ignore invalid location */ }
         return UI._cachedWindowId || null;
     },
 
@@ -101,7 +101,7 @@ const UI = {
             try {
                 UI.controlChannel.removeEventListener('message', UI.handleControlMessage);
                 UI.controlChannel.close();
-            } catch (e) {}
+            } catch (e) { /* ignore closed channel */ }
         }
         UI._controlChannelCtor = BroadcastChannel;
         UI.controlChannel = new BroadcastChannel(connectionID);
@@ -126,7 +126,7 @@ const UI = {
                 sessionScope: UI._getSessionScope(),
                 targetBounds: UI._readWindowBounds(),
             });
-        } catch (e) {}
+        } catch (e) { /* ignore closed channel */ }
     },
     //Initial Loading of the UI
     prime() {
@@ -143,7 +143,7 @@ const UI = {
             if (window.sessionStorage && window.sessionStorage.getItem('kasmvnc_secondary_authed') === '1') {
                 UI.autoReattach = true;
             }
-        } catch (e) {}
+        } catch (e) { /* ignore storage unavailable */ }
         UI._terminatingFromPrimary = false;
         let didUnloadCleanup = false;
         const cleanupSecondaryOnUnload = () => {
@@ -162,7 +162,7 @@ const UI = {
                             screenID: UI.screenID || (UI.screen && UI.screen.screenID) || null,
                             sessionScope: UI._getSessionScope(),
                         });
-                    } catch (err) {}
+                    } catch (err) { /* ignore channel teardown */ }
                 }
                 if (UI.rfb && windowId) {
                     // This is a secondary display - unregister it without disconnecting main session
@@ -306,7 +306,7 @@ const UI = {
             if (window.sessionStorage) {
                 window.sessionStorage.setItem('kasmvnc_secondary_authed', '1');
             }
-        } catch (e) {}
+        } catch (e) { /* ignore storage unavailable */ }
 
         let parsedTarget = null;
         if (!isReattach && window.location && window.location.search) {
@@ -405,19 +405,19 @@ const UI = {
 
         if (!UI.rfb) {
             UI.rfb = new RFB(document.getElementById('noVNC_container'),
-                        document.getElementById('noVNC_keyboardinput'),
-                        "", //URL
-                        {
-                            shared: UI.getSetting('shared', true),
-                            repeaterID: UI.getSetting('repeaterID', false),
-                            credentials: { password: null },
-                            hiDpi: UI.getSetting('enable_hidpi', true, false),
-                            videoRenderingMode: UI.getSetting('video_rendering_mode'),
-                            sessionScope: UI._getSessionScope(),
-                        },
-                        null,
-                        false // Not a primary display
-                    );
+                             document.getElementById('noVNC_keyboardinput'),
+                             "", //URL
+                             {
+                                 shared: UI.getSetting('shared', true),
+                                 repeaterID: UI.getSetting('repeaterID', false),
+                                 credentials: { password: null },
+                                 hiDpi: UI.getSetting('enable_hidpi', true, false),
+                                 videoRenderingMode: UI.getSetting('video_rendering_mode'),
+                                 sessionScope: UI._getSessionScope(),
+                             },
+                             null,
+                             false // Not a primary display
+            );
         }
 
         UI.rfb.addEventListener("connect", UI.connectFinished);
@@ -509,7 +509,7 @@ const UI = {
                 if (UI._matchesPrimaryOrUnconfirmed(event.data.screenID)) {
                     UI._terminatingFromPrimary = true;
                     UI.updateVisualState('disconnected');
-                    try { window.close(); } catch (e) {}
+                    try { window.close(); } catch (e) { /* ignore restricted window close */ }
                 }
                 break;
             case 'probe_secondaries':

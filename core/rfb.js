@@ -1583,7 +1583,7 @@ export default class RFB extends EventTargetMixin {
 
         this._resendClipboardNextUserDrivenEvent = true;
 
-        this._webrtcTimer = setTimeout(function() { this._webrtc._applyWebRTCMediaState('connect') }.bind(this), 3000);
+        this._webrtcTimer = setTimeout(() => { this._webrtc._applyWebRTCMediaState('connect'); }, 3000);
 
         Log.Debug("<< RFB.connect");
     }
@@ -1921,6 +1921,8 @@ export default class RFB extends EventTargetMixin {
             const s = size.screens[i];
             const r = rects[i];
             if (!r ||
+                !isValidVideoScreenId(r.id) ||
+                !isValidVideoScreenId(s.serverScreenId) ||
                 (r.id >>> 0) !== (s.serverScreenId >>> 0) ||
                 r.x !== s.x ||
                 r.y !== s.y ||
@@ -5163,12 +5165,18 @@ export default class RFB extends EventTargetMixin {
             this._primaryServerScreenId = normalizeServerScreenId(screenRects[0].id);
         }
         const primaryScreen = this._display && this._display.screens && this._display.screens[0];
+        // On Xvnc, screenRects[0] identifies the primary output even when shifted right
+        // (left-of-primary layouts place secondary at (0, 0)); only fall back geometrically
+        // across multi-screen lists when no stored/first ID applies.
         const primaryRect = (typeof this._primaryServerScreenId === 'number' &&
             screenRects.find(r => r.id === this._primaryServerScreenId)) ||
+            (this._display && this._display.screens && this._display.screens.length === 1 && screenRects[0]) ||
             (primaryScreen && screenRects.find(r => r.x === primaryScreen.x && r.y === primaryScreen.y)) ||
-            screenRects.find(r => r.x === 0 && r.y === 0) ||
             screenRects[0] ||
             null;
+        if (this._primaryServerScreenId === null && primaryRect) {
+            this._primaryServerScreenId = normalizeServerScreenId(primaryRect.id);
+        }
         if (primaryRect) {
             this._screenIndex = 0;
             this._screenFlags = primaryRect.flags;
@@ -5209,15 +5217,37 @@ export default class RFB extends EventTargetMixin {
             if (primaryRect) {
                 this._display.applyServerResolution(primaryRect.width, primaryRect.height, 0);
             }
-            let fallbackSecIdx = 1;
+            const usedSecIndices = new Set();
+            const unmatchedRects = [];
             for (let i = 0; i < screenRects.length; i += 1) {
                 if (screenRects[i] === primaryRect) {
                     continue;
                 }
-                const targetIdx = this._display.screens.findIndex(s => s.serverScreenId === screenRects[i].id);
-                const idx = targetIdx > 0 ? targetIdx : fallbackSecIdx++;
+                const targetIdx = this._display.screens.findIndex((s, idx) =>
+                    idx > 0 && !usedSecIndices.has(idx) &&
+                    isValidVideoScreenId(screenRects[i].id) &&
+                    s.serverScreenId === (screenRects[i].id >>> 0));
+                if (targetIdx > 0) {
+                    usedSecIndices.add(targetIdx);
+                    this._display.applyServerResolution(screenRects[i].width, screenRects[i].height, targetIdx);
+                } else {
+                    unmatchedRects.push(screenRects[i]);
+                }
+            }
+            let fallbackSecIdx = 1;
+            for (let u = 0; u < unmatchedRects.length; u += 1) {
+                const rect = unmatchedRects[u];
+                let idx = this._display.screens.findIndex((s, sIdx) =>
+                    sIdx > 0 && !usedSecIndices.has(sIdx) && s.x === rect.x && s.y === rect.y);
+                if (idx <= 0) {
+                    while (usedSecIndices.has(fallbackSecIdx) && fallbackSecIdx < this._display.screens.length) {
+                        fallbackSecIdx++;
+                    }
+                    idx = fallbackSecIdx++;
+                }
                 if (idx > 0 && idx < this._display.screens.length) {
-                    this._display.applyServerResolution(screenRects[i].width, screenRects[i].height, idx);
+                    usedSecIndices.add(idx);
+                    this._display.applyServerResolution(rect.width, rect.height, idx);
                 }
             }
         }
@@ -5266,12 +5296,13 @@ export default class RFB extends EventTargetMixin {
                 this._display.viewportChangeSize(primaryRect.width, primaryRect.height);
                 this._updateScale();
             }
+            const hasInvalidVideoScreenId = screenRects.some(r => !isValidVideoScreenId(r.id));
             if (!firstUpdate &&
                 this._isPrimaryDisplay &&
                 this._resizeSession &&
                 !this._viewOnly &&
                 (this._FBU.x === 0 || this._FBU.x === 2) &&
-                screenRects.length !== this._display.screens.length &&
+                (screenRects.length !== this._display.screens.length || hasInvalidVideoScreenId) &&
                 !(this._expectedSecondaryScreens > 0 && (this._display.screens.length - 1) < this._expectedSecondaryScreens)) {
                 const now = Date.now();
                 if (now - this._serverResizeReassertWindowStart > 5000) {

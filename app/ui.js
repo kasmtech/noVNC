@@ -875,9 +875,10 @@ const UI = {
         const enableStats = perfStatsToggle ? perfStatsToggle.checked : false;
         UI.saveSetting('enable_perf_stats');
 
-        if (!enableStats)
+        if (!enableStats) {
             UI.lastRxSample = null;
             UI.rxHistory = [];
+        }
 
         const showPanel = enableStats && !UI.enhancedMetrics;
         document.getElementById("noVNC_connection_stats")?.style.setProperty("visibility", showPanel ? "visible" : "hidden");
@@ -1789,37 +1790,35 @@ const UI = {
             let obj = JSON.parse(e.detail.text);
             let fps = UI.rfb.statsFps;
             const bottleneckStats = UI.getSetting('enable_perf_stats');
-            if (!WebUtil.isInsideKasmVDI()) {
-                const sm = UI.rfb.streamMode;
-                const codecName = (sm === encodings.pseudoEncodingStreamingModeJpegWebp)
-                    ? "JPEG/WEBP"
-                    : (CODEC_VARIANT_NAMES[sm] || ("Codec " + sm));
-                let codecLine = "Codec: " + codecName + " " + UI.rfb._fbWidth + "x" + UI.rfb._fbHeight
-                    + " Q:" + UI.rfb.videoStreamQuality + " @" + UI.rfb.frameRate + "fps";
-                if (obj.length >= 14 && Number(obj[13]) > 0 && Number(obj[13]) !== Number(UI.rfb.frameRate)) {
-                    // The server lowers the rate when the link worsens: show what it is really sending at, and the
-                    // rate the slider asked for.
-                    codecLine = codecLine.replace(/ @\d+fps/, " @" + obj[13] + "fps (set " + UI.rfb.frameRate + ")");
-                }
-                if (obj.length >= 8) {
-                    const algoNames = ["off", "scream", "loss", "hybrid", "scream-ref", "nada"];
-                    const modeNames = ["ConstQual", "Capped", "CBR"];
-                    const algo = algoNames[obj[4]] || ("algo" + obj[4]);
-                    const mode = modeNames[obj[5]] || ("mode" + obj[5]);
-                    codecLine += " | RC: " + algo + " " + mode + " " + obj[6] + "kbps q=" + obj[7] + "ms";
-                }
-                if (obj.length >= 13) {
-                    // obj[8] = congestion controller's current target (kbit/s); obj[9..12] = image-mode adapter state
-                    codecLine += " | target: " + obj[8] + "kbps";
-                    if (obj[9])
-                        codecLine += " | IMG: q<=" + obj[10] + " scale " + obj[11] + "% min-interval " + obj[12] + "ms";
-                }
-                UI._statsConnLine = "CPU: " + obj[0] + "/" + obj[1] + " | Network: " + obj[2] + "/" + obj[3] + " | FPS: " + UI.rfb.statsFps + " Dropped FPS: " + UI.rfb.statsDroppedFps;
-                UI._statsCodecLine = codecLine;
-                document.getElementById("noVNC_connection_stats").innerHTML = UI._statsConnLine + (UI._statsLatencyTag || "") + "<br>" + UI._statsCodecLine;
-                if (UI.fpsChart) {
-                    UI.fpsChart.update(Number(fps));
-                }
+            const sm = UI.rfb.streamMode;
+            const codecName = (sm === encodings.pseudoEncodingStreamingModeJpegWebp)
+                ? "JPEG/WEBP"
+                : (CODEC_VARIANT_NAMES[sm] || ("Codec " + sm));
+            let codecLine = "Codec: " + codecName + " " + UI.rfb._fbWidth + "x" + UI.rfb._fbHeight
+                + " Q:" + UI.rfb.videoStreamQuality + " @" + UI.rfb.frameRate + "fps";
+            if (obj.length >= 14 && Number(obj[13]) > 0 && Number(obj[13]) !== Number(UI.rfb.frameRate)) {
+                // The server lowers the rate when the link worsens: show what it is really sending at, and the
+                // rate the slider asked for.
+                codecLine = codecLine.replace(/ @\d+fps/, " @" + obj[13] + "fps (set " + UI.rfb.frameRate + ")");
+            }
+            if (obj.length >= 8) {
+                const algoNames = ["off", "scream", "loss", "hybrid", "scream-ref", "nada"];
+                const modeNames = ["ConstQual", "Capped", "CBR"];
+                const algo = algoNames[obj[4]] || ("algo" + obj[4]);
+                const mode = modeNames[obj[5]] || ("mode" + obj[5]);
+                codecLine += " | RC: " + algo + " " + mode + " " + obj[6] + "kbps q=" + obj[7] + "ms";
+            }
+            if (obj.length >= 13) {
+                // obj[8] = congestion controller's current target (kbit/s); obj[9..12] = image-mode adapter state
+                codecLine += " | target: " + obj[8] + "kbps";
+                if (obj[9])
+                    codecLine += " | IMG: q<=" + obj[10] + " scale " + obj[11] + "% min-interval " + obj[12] + "ms";
+            }
+            UI._statsConnLine = "CPU: " + obj[0] + "/" + obj[1] + " | Network: " + obj[2] + "/" + obj[3] + " | FPS: " + UI.rfb.statsFps + " Dropped FPS: " + UI.rfb.statsDroppedFps;
+            UI._statsCodecLine = codecLine;
+            document.getElementById("noVNC_connection_stats").innerHTML = UI._statsConnLine + (UI._statsLatencyTag || "") + "<br>" + UI._statsCodecLine;
+            if (UI.fpsChart) {
+                UI.fpsChart.update(Number(fps));
             }
 
             if (bottleneckStats || UI.enhancedMetrics)

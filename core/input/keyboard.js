@@ -65,6 +65,11 @@ export default class Keyboard {
 
     get enableIME() { return this._enableIME; }
     set enableIME(val) {
+        if (!val && this._enableIME != val) {
+            this._imeStarted = false;
+            this._keyboardInputReset();
+        }
+
         this._enableIME = val;
         this.focus();
     }
@@ -481,8 +486,8 @@ export default class Keyboard {
 
     // ===== PUBLIC METHODS =====
 
-    focus() {
-        if (this._enableIME) {
+    focus(options = {}) {
+        if (this._enableIME && options.virtualKeyboard !== false) {
             this._touchInput.focus();
         } else {
             this._screenInput.focus();

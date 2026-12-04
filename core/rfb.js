@@ -16,19 +16,30 @@ import { dragThreshold, supportsCursorURIs, isTouchDevice, isWindows, isMac, isI
 import { clientToElement } from './util/element.js';
 import { setCapture } from './util/events.js';
 import EventTargetMixin from './util/eventtarget.js';
-import Display from "./display.js";
+import Display, { MAX_FB_DIMENSION } from "./display.js";
 import Inflator from "./inflator.js";
 import Deflator from "./deflator.js";
 import Keyboard from "./input/keyboard.js";
 import initializePrinterRelay from "./output/printer.js";
 import initializeSmartcardRelay from "./output/smartcard.js";
+import * as WebUtil from "../app/webutil.js";
+import initializeFido2Relay from "./output/fido2.js";
+import initializeSshAgentRelay from "./output/ssh_agent.js";
 import GestureHandler from "./input/gesturehandler.js";
+import IOSKeyboard from "./input/ioskeyboard.js";
+import TextInputFocusGate from "./input/textinputfocusgate.js";
 import Cursor from "./util/cursor.js";
 import Websock from "./websock.js";
 import DES from "./des.js";
 import KeyTable from "./input/keysym.js";
 import XtScancode from "./input/xtscancodes.js";
 import { encodings } from "./encodings.js";
+import {
+    FRAME_RATE_MAX,
+    FRAME_RATE_MIN,
+    frameRateToPseudoEncoding,
+    isValidFrameRate,
+} from "./util/frame-rate.js";
 import { messages } from "./messages.js";
 import { MouseButtonMapper, xvncButtonToMask } from "./mousebuttonmapper.js";
 
@@ -37,9 +48,10 @@ import CopyRectDecoder from "./decoders/copyrect.js";
 import RREDecoder from "./decoders/rre.js";
 import HextileDecoder from "./decoders/hextile.js";
 import KasmVideoDecoder from "./decoders/kasmvideo.js";
+import WebRTCController from "./decoders/webrtc_controller.js";
 import TightDecoder from "./decoders/tight.js";
 import TightPNGDecoder from "./decoders/tightpng.js";
-import UDPDecoder from './decoders/udp.js';
+import UDPDecoder from "./decoders/udp.js";
 import {FPS, UI_SETTING_PROFILE_OPTIONS} from '../app/constants.js';
 
 // How many seconds to wait for a disconnect to finish
@@ -152,30 +164,36 @@ export default class RFB extends EventTargetMixin {
         this._forcedResolutionY = null;
         this._clipboardBinary = true;
         this._resendClipboardNextUserDrivenEvent = true;
-        this._useUdp = true;
+        this._webrtc = new WebRTCController(this);
+
+        this._imageRectsSeen = false;
+
         this._hiDpi = 'hiDpi' in options ? !!options.hiDpi : false;
         this._enableQOI = false;
         this._videoQuality = 2;
         this._enableWebP = false;
-        this.TransitConnectionStates = {
-            Tcp: Symbol("tcp"),
-            Udp: Symbol("udp"),
-            Upgrading: Symbol("upgrading"),
-            Downgrading: Symbol("downgrading"),
-            Failure: Symbol("failure")
-        }
-        this._transitConnectionState = this.TransitConnectionStates.Tcp;
-        this._lastTransition = null;
-        this._udpConnectFailures = 0; //Failures in upgrading connection to udp
-        this._udpTransitFailures = 0; //Failures in transit after successful upgrade
 
         this._trackFrameStats = false;
+
+        // Client-side input-to-photon latency measurement
+        this._inputLatencyEnabled = false;
+        this._pendingInputs = [];
+        this._latencyStats = [];
+        this._maxPendingInputs = 50;
+        this._nextMeasurementId = 1;
+        this._inflightMeasurementId = null;
+        this._pendingLatencyRender = null;
 
         this._clipboardText = null;
         this._clipboardServerCapabilitiesActions = {};
         this._clipboardServerCapabilitiesFormats = {};
 
         this._threading = true;
+        this._touchMode = 'native';
+        // Set when the server answers our touch pseudo-encoding with the
+        // touch-supported message. Until then (or if it never arrives) touch
+        // input falls back to the gesture emulation regardless of touchMode.
+        this._serverSupportsTouch = false;
 
         // Internal objects
         this._sock = null;              // Websock object
@@ -250,6 +268,7 @@ export default class RFB extends EventTargetMixin {
             handlePointerLockError: this._handlePointerLockError.bind(this),
             handleWheel: this._handleWheel.bind(this),
             handleGesture: this._handleGesture.bind(this),
+            handleNativeTouch: this._handleNativeTouch.bind(this),
             handleFocusChange: this._handleFocusChange.bind(this),
             handleMouseOut: this._handleMouseOut.bind(this),
             handleVisibilityChange: this._handleVisibilityChange.bind(this),
@@ -299,6 +318,7 @@ export default class RFB extends EventTargetMixin {
             throw exc;
         }
         this._display.onflush = this._onFlush.bind(this);
+        this._display.onFrameRendered = this._onFrameRendered.bind(this);
 
         // populate decoder array with objects
         this._decoders[encodings.encodingRaw] = new RawDecoder();
@@ -310,8 +330,19 @@ export default class RFB extends EventTargetMixin {
         this._decoders[encodings.encodingTightPNG] = new TightPNGDecoder();
         this._decoders[encodings.encodingUDP] = new UDPDecoder();
 
+        this._touchInput = touchInput;
         this._keyboard = new Keyboard(this._canvas, touchInput, navigator.keyboard);
         this._keyboard.onkeyevent = this._handleKeyEvent.bind(this);
+        this._textInputFocusGate = new TextInputFocusGate((detail) => {
+            this.dispatchEvent(new CustomEvent("textinputfocus", { detail }));
+        });
+        this._iosKeyboard = !isIOS() ? null : new IOSKeyboard(this._canvas, touchInput, {
+            toRemote: (clientX, clientY) => {
+                const pos = clientToElement(clientX, clientY, this._canvas);
+                return { x: this._display.absX(pos.x), y: this._display.absY(pos.y) };
+            },
+            enabled: () => this.autoKeyboard,
+        });
 
         this._gestures = new GestureHandler();
 
@@ -324,6 +355,7 @@ export default class RFB extends EventTargetMixin {
         // ===== PROPERTIES =====
         this.dragViewport = false;
         this.focusOnClick = true;
+        this.autoKeyboard = true;
         this.lastActiveAt = options.lastActiveAt || Date.now();
 
         this._viewOnly = false;
@@ -350,7 +382,6 @@ export default class RFB extends EventTargetMixin {
     }
 
     // ===== PROPERTIES =====
-
     get connectionID() { return this._connectionID; }
 
     get translateShortcuts() { return this._keyboard.translateShortcuts; }
@@ -484,7 +515,7 @@ export default class RFB extends EventTargetMixin {
 
     get antiAliasing() { return this._display.antiAliasing; }
     set antiAliasing(value) {
-       this._display.antiAliasing = value;
+        this._display.antiAliasing = value;
     }
 
     get jpegVideoQuality() { return this._jpegVideoQuality; }
@@ -631,8 +662,8 @@ export default class RFB extends EventTargetMixin {
 
     get frameRate() { return this._frameRate; }
     set frameRate(value) {
-        if (!Number.isInteger(value) || value < 1 || value > 120) {
-            Log.Error("frame rate must be an integer between 1 and 120");
+        if (!isValidFrameRate(value)) {
+            Log.Error(`frame rate must be an integer between ${FRAME_RATE_MIN} and ${FRAME_RATE_MAX}`);
             return;
         }
 
@@ -651,6 +682,11 @@ export default class RFB extends EventTargetMixin {
             return;
         }
 
+        if (value > MAX_FB_DIMENSION) {
+            Log.Warn("Clamping max video resolution width " + value + " to " + MAX_FB_DIMENSION);
+            value = MAX_FB_DIMENSION;
+        }
+
         if (this._maxVideoResolutionX === value) {
             return;
         }
@@ -664,6 +700,11 @@ export default class RFB extends EventTargetMixin {
         if (!Number.isInteger(value) || value < 100 ) {
             Log.Error("max video resolution must be an integer greater than 100");
             return;
+        }
+
+        if (value > MAX_FB_DIMENSION) {
+            Log.Warn("Clamping max video resolution height " + value + " to " + MAX_FB_DIMENSION);
+            value = MAX_FB_DIMENSION;
         }
 
         if (this._maxVideoResolutionY === value) {
@@ -737,19 +778,23 @@ export default class RFB extends EventTargetMixin {
 
     get statsFps() { return this._display.fps; }
     get statsDroppedFps() { return this._display.droppedFps; }
+    // WebRTC RTP media bytes are not counted (no counters in the WebRTC
+    // controller), so this reports TCP receive bytes only.
+    get statsRxBytes() {
+        return this.statsTcpRxBytes;
+    }
+    get statsTcpRxBytes() {
+        return this._sock ? this._sock.rxBytes : 0;
+    }
+    // True when the stream is not carried over a WebRTC session.
+    get statsTcpTransit() {
+        return !this._webrtc._webrtcSessionActive;
+    }
 
-    get enableWebRTC() { return this._useUdp; }
+    get enableWebRTC() { return this._webrtc._useUdp; }
     set enableWebRTC(value) {
-        this._useUdp = value;
-        if (!value) {
-            if (this.isConnected && (this._transitConnectionState !== this.TransitConnectionStates.Tcp)) {
-                this._sendUdpDowngrade();
-            }
-        } else {
-            if (this.isConnected && (this._transitConnectionState !== this.TransitConnectionStates.Udp)) {
-                this._sendUdpUpgrade();
-            }
-        }
+        this._webrtc._useUdp = value;
+        this._webrtc._applyWebRTCMediaState('toggle');
     }
 
     get enableHiDpi() { return this._hiDpi; }
@@ -767,6 +812,21 @@ export default class RFB extends EventTargetMixin {
             this._threading = value;
             this._display.threading = value;
         }
+    }
+
+    get touchMode() { return this._touchMode; }
+    set touchMode(value) {
+        if (value !== this._touchMode) {
+            this._touchMode = value;
+            this._textInputFocusGate.reset();
+            this._iosKeyboard?.reset();
+            this._updateGestureHandler();
+        }
+    }
+
+    // True only when the user asked for native touch AND the server accepts it.
+    get nativeTouchActive() {
+        return this._touchMode === 'native' && this._serverSupportsTouch;
     }
 
     get hwEncoderProfile() { return this._hwEncoderProfile; }
@@ -813,6 +873,7 @@ export default class RFB extends EventTargetMixin {
             if (this._display) {
                 this._display.preferSoftwareDecode = value === encodings.pseudoEncodingStreamingModeAVCNVENC;
             }
+            this._webrtc._applyWebRTCMediaState('streamMode');
         }
     }
 
@@ -1040,6 +1101,10 @@ export default class RFB extends EventTargetMixin {
             return;
         }
 
+        if (down && this._inputLatencyEnabled) {
+            this._trackInputEvent('keydown', 0, 0);
+        }
+
         const scancode = XtScancode[code];
 
         if (this._qemuExtKeyEventSupported && scancode) {
@@ -1075,12 +1140,20 @@ export default class RFB extends EventTargetMixin {
         }
     }
 
-    focus() {
-        this._keyboard.focus();
+    focus(options = {}) {
+        this._keyboard.focus(options);
     }
 
     blur() {
         this._keyboard.blur();
+    }
+
+    isLocalEditableFocused() {
+        const el = document.activeElement;
+        if (!el || el.id === 'noVNC_keyboardinput')
+            return false;
+
+        return el.isContentEditable || el.tagName === 'INPUT' || el.tagName === 'TEXTAREA';
     }
 
     checkLocalClipboard() {
@@ -1097,7 +1170,7 @@ export default class RFB extends EventTargetMixin {
                     navigator.clipboard.readText().then(function (text) {
                         this.clipboardPasteFrom(text);
                     }.bind(this)).catch(function () {
-                      return Log.Debug("Failed to read system clipboard");
+                        return Log.Debug("Failed to read system clipboard");
                     });
                 }
             }
@@ -1203,7 +1276,9 @@ export default class RFB extends EventTargetMixin {
 
     requestBottleneckStats() {
         if (this._isPrimaryDisplay) {
-            RFB.messages.requestStats(this._sock);
+            RFB.messages.requestStats(this._sock, messages.msgTypeRequestStats);
+            RFB.messages.requestStats(this._sock, messages.msgTypeNetworkStats);
+            RFB.messages.requestStats(this._sock, messages.msgTypeSystemStats);
         }
     }
 
@@ -1230,11 +1305,6 @@ export default class RFB extends EventTargetMixin {
         }));
     }
 
-    _changeTransitConnectionState(value) {
-        Log.Info("Transit state change from " + this._transitConnectionState.toString() + ' to ' + value.toString());
-        this._transitConnectionState = value;
-    }
-
     _setupWebSocket() {
         this._sock = new Websock();
         this._sock.on('message', () => {
@@ -1247,7 +1317,7 @@ export default class RFB extends EventTargetMixin {
                 Log.Debug("Starting VNC handshake");
             } else {
                 this._fail("Unexpected server connection while " +
-                           this._rfbConnectionState);
+                    this._rfbConnectionState);
             }
         });
         this._sock.on('close', (e) => {
@@ -1279,7 +1349,7 @@ export default class RFB extends EventTargetMixin {
             } else if (e.wasClean === false || e.code === 1006) {
                 this._rfbCleanDisconnect = false;
             }
-        switch (this._rfbConnectionState) {
+            switch (this._rfbConnectionState) {
                 case 'connecting':
                     this._fail("Connection closed " + msg);
                     break;
@@ -1294,11 +1364,11 @@ export default class RFB extends EventTargetMixin {
                     break;
                 case 'disconnected':
                     this._fail("Unexpected server disconnect " +
-                               "when already disconnected " + msg);
+                        "when already disconnected " + msg);
                     break;
                 default:
                     this._fail("Unexpected server disconnect before connecting " +
-                               msg);
+                        msg);
                     break;
             }
             this._sock.off('close');
@@ -1314,6 +1384,8 @@ export default class RFB extends EventTargetMixin {
 
     _connect() {
         Log.Debug(">> RFB.connect");
+
+        this._serverSupportsTouch = false;
 
         if (this._url && this._isPrimaryDisplay) {
             try {
@@ -1341,7 +1413,7 @@ export default class RFB extends EventTargetMixin {
         // Make our elements part of the page
         this._target.appendChild(this._screen);
 
-        this._gestures.attach(this._canvas);
+        this._updateGestureHandler();
 
         this._cursor.attach(this._canvas);
         this._refreshCursor();
@@ -1368,6 +1440,7 @@ export default class RFB extends EventTargetMixin {
         // have to do anything.
         if (isIOS()) {
             this._canvas.addEventListener("touchend", this._eventHandlers.updateHiddenKeyboard);
+            this._iosKeyboard.attach();
         }
 
         // Mouse events
@@ -1397,117 +1470,14 @@ export default class RFB extends EventTargetMixin {
         this._canvas.addEventListener("gesturemove", this._eventHandlers.handleGesture);
         this._canvas.addEventListener("gestureend", this._eventHandlers.handleGesture);
 
+        this._canvas.addEventListener("touchstart", this._eventHandlers.handleNativeTouch, true);
+        this._canvas.addEventListener("touchmove", this._eventHandlers.handleNativeTouch, true);
+        this._canvas.addEventListener("touchend", this._eventHandlers.handleNativeTouch, true);
+        this._canvas.addEventListener("touchcancel", this._eventHandlers.handleNativeTouch, true);
+
         this._resendClipboardNextUserDrivenEvent = true;
 
-        // WebRTC UDP datachannel inits
-        if (typeof RTCPeerConnection !== 'undefined' && this._isPrimaryDisplay) {
-            this._udpBuffer = new Map();
-
-            this._udpPeer = new RTCPeerConnection({
-                iceServers: [{
-                    urls: ["stun:stun.l.google.com:19302"]
-                }]
-            });
-            let peer = this._udpPeer;
-
-            peer.onicecandidate = function(e) {
-                if (e.candidate)
-                    Log.Debug("received ice candidate", e.candidate);
-                else
-                    Log.Debug("all candidates received");
-            }
-
-            peer.ondatachannel = function(e) {
-                Log.Debug("peer connection on data channel", e);
-            }
-
-            this._udpChannel = peer.createDataChannel("webudp", {
-                ordered: false,
-                maxRetransmits: 0
-            });
-            this._udpChannel.binaryType = "arraybuffer";
-
-            this._udpChannel.onerror = function(e) {
-                Log.Error("data channel error " + e.message);
-                this._udpTransitFailures+=1;
-                this._sendUdpDowngrade();
-            }
-
-            let sock = this._sock;
-            let udpBuffer = this._udpBuffer;
-            let me = this;
-            this._udpChannel.onmessage = function(e) {
-                //Log.Info("got udp msg", e.data);
-                const u8 = new Uint8Array(e.data);
-                // Got an UDP packet. Do we need reassembly?
-                const id = parseInt(u8[0] +
-                                    (u8[1] << 8) +
-                                    (u8[2] << 16) +
-                                    (u8[3] << 24), 10);
-                const i = parseInt(u8[4] +
-                                   (u8[5] << 8) +
-                                   (u8[6] << 16) +
-                                   (u8[7] << 24), 10);
-                const pieces = parseInt(u8[8] +
-                                        (u8[9] << 8) +
-                                        (u8[10] << 16) +
-                                        (u8[11] << 24), 10);
-                const hash = parseInt(u8[12] +
-                                        (u8[13] << 8) +
-                                        (u8[14] << 16) +
-                                        (u8[15] << 24), 10);
-                // TODO: check the hash. It's the low 32 bits of XXH64, seed 0
-                const frame_id = parseInt(u8[16] +
-                                        (u8[17] << 8) +
-                                        (u8[18] << 16) +
-                                        (u8[19] << 24), 10);
-
-                if (me._transitConnectionState !== me.TransitConnectionStates.Udp) {
-                    me._display.clear();
-                    me._changeTransitConnectionState(me.TransitConnectionStates.Udp);
-                }
-
-                if (pieces == 1) { // Handle it immediately
-                    me._handleUdpRect(u8.slice(20), frame_id);
-                } else { // Use buffer
-                    const now = Date.now();
-
-                    if (udpBuffer.has(id)) {
-                        let item = udpBuffer.get(id);
-                        item.recieved_pieces += 1;
-                        item.data[i] = u8.slice(20);
-                        item.total_bytes += item.data[i].length;
-
-                        if (item.total_pieces == item.recieved_pieces) {
-                            // Message is complete, combile data into a single array
-                            var finaldata = new Uint8Array(item.total_bytes);
-                            let z = 0;
-                            for (let x = 0; x < item.data.length; x++) {
-                                finaldata.set(item.data[x], z);
-                                z += item.data[x].length;
-                            }
-                            udpBuffer.delete(id);
-                            me._handleUdpRect(finaldata, frame_id);
-                        }
-                    } else {
-                        let item = {
-                            total_pieces: pieces,   // number of pieces expected
-                                arrival: now,       //time first piece was recieved
-                            recieved_pieces: 1,     // current number of pieces in data
-                            total_bytes: 0,         // total size of all data pieces combined
-                            data: new Array(pieces)
-                        }
-                        item.data[i] = u8.slice(20);
-                        item.total_bytes = item.data[i].length;
-                        udpBuffer.set(id, item);
-                    }
-                }
-            }
-        }
-
-	    if (this._useUdp && typeof RTCPeerConnection !== 'undefined' && this._isPrimaryDisplay) {
-            setTimeout(function() { this._sendUdpUpgrade() }.bind(this), 3000);
-        }
+        setTimeout(function() { this._webrtc._applyWebRTCMediaState('connect') }.bind(this), 3000);
 
         Log.Debug("<< RFB.connect");
     }
@@ -1518,7 +1488,12 @@ export default class RFB extends EventTargetMixin {
         this._canvas.removeEventListener("gesturestart", this._eventHandlers.handleGesture);
         this._canvas.removeEventListener("gesturemove", this._eventHandlers.handleGesture);
         this._canvas.removeEventListener("gestureend", this._eventHandlers.handleGesture);
+        this._canvas.removeEventListener("touchstart", this._eventHandlers.handleNativeTouch, true);
+        this._canvas.removeEventListener("touchmove", this._eventHandlers.handleNativeTouch, true);
+        this._canvas.removeEventListener("touchend", this._eventHandlers.handleNativeTouch, true);
+        this._canvas.removeEventListener("touchcancel", this._eventHandlers.handleNativeTouch, true);
         this._canvas.removeEventListener("wheel", this._eventHandlers.handleWheel);
+        this._iosKeyboard?.detach();
         this._canvas.removeEventListener('mousedown', this._eventHandlers.handleMouse);
         this._canvas.removeEventListener('mouseup', this._eventHandlers.handleMouse);
         this._canvas.removeEventListener('mousemove', this._eventHandlers.handleMouse);
@@ -1540,6 +1515,8 @@ export default class RFB extends EventTargetMixin {
 
         this._keyboard.ungrab();
         this._gestures.detach();
+        this._webrtc._stopImageChannel(false);
+        this._webrtc._teardownAllWebRTCScreens();
         if (this._isPrimaryDisplay) {
             this._sock.close();
         } else {
@@ -1570,8 +1547,14 @@ export default class RFB extends EventTargetMixin {
 
     _updateHiddenKeyboard(event) {
         // On iOS 15 the navigation bar is at the bottom so we need to account for it
+        const input = document.getElementById('noVNC_keyboardinput');
         const y = Math.max(0, event.pageY - 50);
-        document.querySelector("#noVNC_keyboardinput").style.top = `${y}px`;
+        input.style.top = `${y}px`;
+        input.style.left = `${event.pageX}px`;
+
+        requestAnimationFrame(() => {
+            input.style.pointerEvents = 'none';
+        });
     }
 
     _handleFocusChange(event) {
@@ -1592,6 +1575,8 @@ export default class RFB extends EventTargetMixin {
                 Log.Debug("Window focused while user switched between tabs.");
             }
 
+            if (this._keyboard.enableIME && this.focusOnClick && !this._viewOnly && (WebUtil.isInsideKasmVDI() || !this.isLocalEditableFocused()))
+                this.focus();
         }
 
         if (document.visibilityState === "visible" && this._lastVisibilityState === "hidden") {
@@ -1608,6 +1593,9 @@ export default class RFB extends EventTargetMixin {
     }
 
     _focusCanvas(event) {
+        // Do not let the touch-generated mousedown focus the IME before click.
+        if (this._iosKeyboard?.ownsMouse && this.nativeTouchActive &&
+            event.type === 'mousedown') return;
         // Hack:
         // On most mobile phones it's possible to play audio
         // only if it's triggered by user action. It's also
@@ -1632,8 +1620,10 @@ export default class RFB extends EventTargetMixin {
             return;
         }
 
-        this.focus();
+        const deferToTouchEnd = isIOS() && this.nativeTouchActive &&
+                                event.type === 'touchstart';
 
+        this.focus({virtualKeyboard: !deferToTouchEnd});
     }
 
     _setDesktopName(name) {
@@ -1713,6 +1703,16 @@ export default class RFB extends EventTargetMixin {
                 return;
             }
 
+            const screensBefore = this._display.snapshotScreens();
+            const candidate = this._screenSize(undefined, true);
+
+            if (!this._validateDimensions(candidate.serverWidth, candidate.serverHeight)) {
+                Log.Warn("Not requesting remote resize to " + candidate.serverWidth + "x" + candidate.serverHeight + " (max " + MAX_FB_DIMENSION + ")");
+                this._display.restoreScreens(screensBefore);
+
+                return;
+            }
+
             //zero out the server reported resolution
             for (let i=0; i < this._display.screens.length; i++) {
                 this._display.applyServerResolution(0, 0, this._display.screens[i].screenIndex);
@@ -1723,7 +1723,7 @@ export default class RFB extends EventTargetMixin {
             RFB.messages.setDesktopSize(this._sock, size, this._screenFlags);
 
             Log.Debug('Requested new desktop size: ' +
-                   size.serverWidth + 'x' + size.serverHeight);
+                size.serverWidth + 'x' + size.serverHeight);
         } else if (this._display.screenIndex > 0) {
             //re-register the secondary display with new resolution
             let details = null
@@ -1744,8 +1744,8 @@ export default class RFB extends EventTargetMixin {
     }
 
     // Gets the the size of the available screen
-    _screenSize (limited) {
-        return this._display.getScreenSize(this.videoQuality, this.forcedResolutionX, this.forcedResolutionY, this._hiDpi, limited, !this._resizeSession, this._streamMode);
+    _screenSize (limited, ignoreServerReported) {
+        return this._display.getScreenSize(this.videoQuality, this.forcedResolutionX, this.forcedResolutionY, this._hiDpi, limited, !this._resizeSession, this._streamMode, ignoreServerReported);
     }
 
     _fixScrollbars() {
@@ -1786,7 +1786,7 @@ export default class RFB extends EventTargetMixin {
             case 'connected':
                 if (oldstate !== 'connecting') {
                     Log.Error("Bad transition to connected state, " +
-                               "previous connection state: " + oldstate);
+                        "previous connection state: " + oldstate);
                     return;
                 }
                 break;
@@ -1794,7 +1794,7 @@ export default class RFB extends EventTargetMixin {
             case 'disconnected':
                 if (oldstate !== 'disconnecting') {
                     Log.Error("Bad transition to disconnected state, " +
-                               "previous connection state: " + oldstate);
+                        "previous connection state: " + oldstate);
                     return;
                 }
                 break;
@@ -1802,7 +1802,7 @@ export default class RFB extends EventTargetMixin {
             case 'connecting':
                 if (oldstate !== '') {
                     Log.Error("Bad transition to connecting state, " +
-                               "previous connection state: " + oldstate);
+                        "previous connection state: " + oldstate);
                     return;
                 }
                 break;
@@ -1810,7 +1810,7 @@ export default class RFB extends EventTargetMixin {
             case 'disconnecting':
                 if (oldstate !== 'connected' && oldstate !== 'connecting') {
                     Log.Error("Bad transition to disconnecting state, " +
-                               "previous connection state: " + oldstate);
+                        "previous connection state: " + oldstate);
                     return;
                 }
                 break;
@@ -1871,10 +1871,10 @@ export default class RFB extends EventTargetMixin {
             case 'disconnected':
                 this.dispatchEvent(new CustomEvent(
                     "disconnect", { detail:
-                                    { clean: this._rfbCleanDisconnect,
-                                      reason: this._disconnectReason,
-                                      code: this._disconnectCode,
-                                      serverNotice: this._lastServerDisconnectNotice } }));
+                            { clean: this._rfbCleanDisconnect,
+                                reason: this._disconnectReason,
+                                code: this._disconnectCode,
+                                serverNotice: this._lastServerDisconnectNotice } }));
                 this._disconnectReason = null;
                 this._disconnectCode = null;
                 this._lastServerDisconnectNotice = null;
@@ -1917,7 +1917,7 @@ export default class RFB extends EventTargetMixin {
     _setCapability(cap, val) {
         this._capabilities[cap] = val;
         this.dispatchEvent(new CustomEvent("capabilities",
-                                           { detail: { capabilities: this._capabilities } }));
+            { detail: { capabilities: this._capabilities } }));
     }
 
     _proxyRFBMessage(messageType, data) {
@@ -1964,7 +1964,11 @@ export default class RFB extends EventTargetMixin {
                         this.dispatchEvent(new CustomEvent("screenregistered", {}));
                         Log.Info(`Secondary monitor (${event.data.screenID}) has been removed.`);
                         const size = this._screenSize();
-                        RFB.messages.setDesktopSize(this._sock, size, this._screenFlags);
+                        if (this._validateDimensions(size.serverWidth, size.serverHeight)) {
+                            RFB.messages.setDesktopSize(this._sock, size, this._screenFlags);
+                        } else {
+                            Log.Warn("Not requesting remote resize to " + size.serverWidth + "x" + size.serverHeight + " (max " + MAX_FB_DIMENSION + ")");
+                        }
                         this._sendEncodings();
                         this._updateContinuousUpdates();
                         this.dispatchEvent(new CustomEvent("screenregistered", {}));
@@ -2102,6 +2106,7 @@ export default class RFB extends EventTargetMixin {
             let size = this._screenSize();
             this._display.resize(size.screens[0].serverWidth, size.screens[0].serverHeight);
             this._display.autoscale(size.screens[0].serverWidth, size.screens[0].serverHeight, size.screens[0].scale);
+            this._webrtc._layoutWebRTCVideos();
 
             let screen = size.screens[0];
             const windowId = new URLSearchParams(document.location.search).get('windowId');
@@ -2179,6 +2184,7 @@ export default class RFB extends EventTargetMixin {
     }
 
     _handleKeyEvent(keysym, code, down) {
+        this._iosKeyboard?.reset();
         this.sendKey(keysym, code, down);
     }
 
@@ -2199,6 +2205,9 @@ export default class RFB extends EventTargetMixin {
     }
 
     _handleMouse(ev) {
+        if (this._iosKeyboard && this.nativeTouchActive && this._iosKeyboard.handleMouse(ev)) {
+            return;
+        }
         /*
          * We don't check connection status or viewOnly here as the
          * mouse events might be used to control the viewport
@@ -2245,7 +2254,7 @@ export default class RFB extends EventTargetMixin {
             this._cursor.move(pos.x, pos.y);
         } else {
             pos = clientToElement(ev.clientX, ev.clientY,
-                                  this._canvas);
+                this._canvas);
         }
 
         this._mouseLastScreenIndex = this._display.screenIndex;
@@ -2253,7 +2262,7 @@ export default class RFB extends EventTargetMixin {
         const mappedButton = this.mouseButtonMapper.get(ev.button);
         switch (ev.type) {
             case 'mousedown':
-                if (this._display.screens.length === 0 || window.self === window.top) {
+                if (this._display.screens.length === 0 || window.self === window.top || this._keyboard.enableIME) {
                 	ev.preventDefault();
                 }
                 setCapture(this._canvas);
@@ -2291,7 +2300,7 @@ export default class RFB extends EventTargetMixin {
                 Log.Debug('Mouse Up');
                 break;
             case 'mousemove':
-            	ev.preventDefault();
+                ev.preventDefault();
                 if (this._isPrimaryDisplay && this._pointerLock && this._directMouseEnabled) {
                     // Direct drive: convert display-pixel deltas to server-pixel
                     // deltas by dividing by the viewport scale factor.  Accumulate
@@ -2365,6 +2374,11 @@ export default class RFB extends EventTargetMixin {
 
         if (down) {
             this._mouseButtonMask |= bmask;
+
+            // Track input for latency measurement (client-side only)
+            if (this._inputLatencyEnabled) {
+                this._trackInputEvent('mousedown', x, y);
+            }
         } else {
             this._mouseButtonMask &= ~bmask;
         }
@@ -2381,11 +2395,12 @@ export default class RFB extends EventTargetMixin {
             const deltaY = this._viewportDragPos.y - y;
 
             if (this._viewportHasMoved || (Math.abs(deltaX) > dragThreshold ||
-                                           Math.abs(deltaY) > dragThreshold)) {
+                Math.abs(deltaY) > dragThreshold)) {
                 this._viewportHasMoved = true;
 
                 this._viewportDragPos = {'x': x, 'y': y};
                 this._display.viewportChangePos(deltaX, deltaY);
+                this._webrtc._layoutWebRTCVideos();
             }
 
             // Skip sending mouse events
@@ -2428,7 +2443,7 @@ export default class RFB extends EventTargetMixin {
     _handleDelayedMouseMove() {
         this._mouseMoveTimer = null;
         this._sendMouse(this._mousePos.x, this._mousePos.y,
-                        this._mouseButtonMask);
+            this._mouseButtonMask);
         this._mouseLastMoveTime = Date.now();
     }
 
@@ -2456,9 +2471,8 @@ export default class RFB extends EventTargetMixin {
     }
 
     _sendMouse(x, y, mask) {
-        if (this._rfbConnectionState !== 'connected') { return; }
-        if (this._viewOnly) { return; } // View only, skip mouse events
-        if (!this._isPrimaryDisplay) { return; }
+        if (!this.isConnected || this._viewOnly || !this._isPrimaryDisplay)
+            return;
 
         if (this._pointerLock && this._directMouseEnabled) {
             // Direct drive: button state changes only (movement is sent raw from _handleMouse)
@@ -2470,8 +2484,8 @@ export default class RFB extends EventTargetMixin {
     }
 
     _sendScroll(x, y, dX, dY) {
-        if (this._rfbConnectionState !== 'connected') { return; }
-        if (this._viewOnly) { return; } // View only, skip mouse events
+        if (!this.isConnected || this._viewOnly)  // View only, skip mouse events
+            return;
 
         if (this._pointerLock && this._directMouseEnabled) {
             this._sendDirectMouse(0, 0, this._mouseButtonMask, dX, dY);
@@ -2483,15 +2497,128 @@ export default class RFB extends EventTargetMixin {
     }
 
     _sendDirectMouse(dx, dy, buttonMask, scrollDX, scrollDY) {
-        if (this._rfbConnectionState !== 'connected') { return; }
-        if (this._viewOnly) { return; }
-        if (!this._isPrimaryDisplay) { return; }
+        if (!this.isConnected || this._viewOnly || !this._isPrimaryDisplay)
+            return;
+
         RFB.messages.directMouseEvent(this._sock, dx, dy, buttonMask, scrollDX, scrollDY);
     }
 
+    _trackInputEvent(eventType, x, y) {
+        const now = performance.now();
+        const measurementId = this._nextMeasurementId++;
+
+        if (this._nextMeasurementId > 0xFFFFFFFF) {
+            this._nextMeasurementId = 1;
+        }
+
+        // Drop entries older than 2 seconds — they will never be matched
+        while (this._pendingInputs.length > 0 &&
+               (now - this._pendingInputs[0].timestamp) > 2000) {
+            this._pendingInputs.shift();
+        }
+
+        this._pendingInputs.push({
+            timestamp: now,
+            type: eventType,
+            x: x,
+            y: y,
+            measurementId: measurementId
+        });
+
+        // Only send one measurement request at a time. If a previous
+        // request is still in flight, skip sending — the server uses a
+        // single slot so it would overwrite the old ID anyway, and the
+        // near-instant response for an ID that arrived mid-frame-update
+        // produces false low-latency readings.
+        if (this._rfbConnectionState === 'connected' &&
+            this._inflightMeasurementId === null) {
+            this._inflightMeasurementId = measurementId;
+            RFB.messages.latencyMeasurementRequest(this._sock, measurementId);
+        }
+    }
+
+    _recordLatencyMeasurement(measurement) {
+        this._latencyStats.push(measurement);
+
+        // Keep only last 50 measurements for responsive averages
+        while (this._latencyStats.length > 50) {
+            this._latencyStats.shift();
+        }
+
+        // Calculate and emit statistics
+        if (this._latencyStats.length >= 3) {
+            const totalStats = this._calculateStats(this._latencyStats.map(m => m.totalLatency));
+            const networkStats = this._calculateStats(this._latencyStats.map(m => m.networkLatency));
+            const renderStats = this._calculateStats(this._latencyStats.map(m => m.clientRenderTime));
+
+            Log.Debug(`[latency stats] samples=${this._latencyStats.length} total avg=${totalStats.avg.toFixed(1)}ms p50=${totalStats.p50.toFixed(1)}ms p95=${totalStats.p95.toFixed(1)}ms network avg=${networkStats.avg.toFixed(1)}ms render avg=${renderStats.avg.toFixed(1)}ms`);
+
+            // Emit event for UI
+            this.dispatchEvent(new CustomEvent('inputlatency', {
+                detail: {
+                    latest: measurement.totalLatency,
+                    average: totalStats.avg,
+                    min: totalStats.min,
+                    max: totalStats.max,
+                    p50: totalStats.p50,
+                    p95: totalStats.p95,
+                    p99: totalStats.p99,
+                    networkAvg: networkStats.avg,
+                    networkP95: networkStats.p95,
+                    renderAvg: renderStats.avg,
+                    renderP95: renderStats.p95,
+                    samples: this._latencyStats.length
+                }
+            }));
+
+            // Log periodically
+            if (this._latencyStats.length % 100 === 0)
+                Log.Info(`Input latency: total avg=${totalStats.avg.toFixed(1)}ms p95=${totalStats.p95.toFixed(1)}ms network avg=${networkStats.avg.toFixed(1)}ms render avg=${renderStats.avg.toFixed(1)}ms (${this._latencyStats.length} samples)`);
+        }
+    }
+
+    _calculateStats(values) {
+        const sorted = [...values].sort((a, b) => a - b);
+        const sum = values.reduce((a, b) => a + b, 0);
+        const n = sorted.length;
+        const percentile = (p) => sorted[Math.min(Math.ceil(n * p) - 1, n - 1)];
+
+        return {
+            avg: sum / n,
+            min: sorted[0],
+            max: sorted[n - 1],
+            p50: percentile(0.50),
+            p95: percentile(0.95),
+            p99: percentile(0.99)
+        };
+    }
+
+    // Public API for enabling/disabling latency measurement
+    enableInputLatencyMeasurement(enabled) {
+        this._inputLatencyEnabled = enabled;
+
+        if (!enabled) {
+            this._pendingInputs = [];
+            this._pendingLatencyRender = null;
+            this._inflightMeasurementId = null;
+        }
+
+        Log.Info(`Input latency measurement ${enabled ? 'enabled' : 'disabled'}`);
+    }
+
+    getInputLatencyStats() {
+        if (this._latencyStats.length === 0) {
+            return null;
+        }
+
+        const latencies = this._latencyStats.map(m => m.latency);
+        return this._calculateStats(latencies);
+    }
+
     _handleWheel(ev) {
-        if (this._rfbConnectionState !== 'connected') { return; }
-        if (this._viewOnly) { return; } // View only, skip mouse events
+        this._iosKeyboard?.reset();
+        if (!this.isConnected || this._viewOnly)  // View only, skip mouse events
+            return;
 
         ev.stopPropagation();
         ev.preventDefault();
@@ -2545,6 +2672,60 @@ export default class RFB extends EventTargetMixin {
         this._sendScroll(pointer.x, pointer.y, dX, dY);
     }
 
+    _handleNativeTouch(ev) {
+        if (!this.nativeTouchActive) {
+            return;
+        }
+
+        if (!this.isConnected || this._viewOnly || !this._isPrimaryDisplay)
+            return;
+
+        Log.Debug(`Native touch event: ${ev.type}, touches: ${ev.changedTouches.length}, target: ${ev.target.tagName}`);
+
+        // A tap that may open the iOS keyboard is left uncancelled.
+        if (!this._iosKeyboard?.handleTouch(ev))
+            ev.preventDefault();
+
+        const changed = ev.changedTouches;
+        for (let i = 0; i < changed.length; i++) {
+            const touch = changed[i];
+            const pos = clientToElement(touch.clientX, touch.clientY, this._canvas);
+            const x = this._display.absX(pos.x);
+            const y = this._display.absY(pos.y);
+            // Browser touch identifiers can be large or negative; coerce to an
+            // unsigned 32-bit value to match the wire format.
+            const id = touch.identifier >>> 0;
+
+            let state;
+            if (ev.type === 'touchstart') {
+                state = 0; // begin
+            } else if (ev.type === 'touchmove') {
+                state = 1; // update
+            } else {
+                // touchend / touchcancel
+                state = 2; // end
+            }
+
+            this._sendTouch(id, state, x, y);
+        }
+
+        this._textInputFocusGate.handleTouch(ev);
+    }
+
+    _sendTouch(id, state, x, y) {
+        RFB.messages.touchEvent(this._sock, id, state, x, y);
+    }
+
+    _updateGestureHandler() {
+        if (this.nativeTouchActive) {
+            this._gestures.detach();
+        } else {
+            this._gestures.attach(this._canvas);
+        }
+
+        this._cursor.nativeTouch = this.nativeTouchActive;
+    }
+
     _fakeMouseMove(ev, elementX, elementY) {
         if (this._isPrimaryDisplay) {
             this._handleMouseMove(elementX, elementY, false, true);
@@ -2558,7 +2739,7 @@ export default class RFB extends EventTargetMixin {
 
     _handleTapEvent(ev, bmask) {
         let pos = clientToElement(ev.detail.clientX, ev.detail.clientY,
-                                  this._canvas);
+            this._canvas);
 
         // If the user quickly taps multiple times we assume they meant to
         // hit the same spot, so slightly adjust coordinates
@@ -2572,8 +2753,8 @@ export default class RFB extends EventTargetMixin {
 
             if (distance < DOUBLE_TAP_THRESHOLD) {
                 pos = clientToElement(this._gestureFirstDoubleTapEv.detail.clientX,
-                                      this._gestureFirstDoubleTapEv.detail.clientY,
-                                      this._canvas);
+                    this._gestureFirstDoubleTapEv.detail.clientY,
+                    this._canvas);
             } else {
                 this._gestureFirstDoubleTapEv = ev;
             }
@@ -2600,10 +2781,14 @@ export default class RFB extends EventTargetMixin {
     }
 
     _handleGesture(ev) {
+        if (this.nativeTouchActive) {
+            return;
+        }
+
         let magnitude;
 
         let pos = clientToElement(ev.detail.clientX, ev.detail.clientY,
-                                  this._canvas);
+            this._canvas);
         switch (ev.type) {
             case 'gesturestart':
                 switch (ev.detail.type) {
@@ -2633,7 +2818,7 @@ export default class RFB extends EventTargetMixin {
                         break;
                     case 'pinch':
                         this._gestureLastMagnitudeX = Math.hypot(ev.detail.magnitudeX,
-                                                                 ev.detail.magnitudeY);
+                            ev.detail.magnitudeY);
                         this._fakeMouseMove(ev, pos.x, pos.y);
                         break;
                 }
@@ -2766,7 +2951,7 @@ export default class RFB extends EventTargetMixin {
         }
 
         const cversion = "00" + parseInt(this._rfbVersion, 10) +
-                       ".00" + ((this._rfbVersion * 10) % 10);
+            ".00" + ((this._rfbVersion * 10) % 10);
         this._sock.sendString("RFB " + cversion + "\n");
         Log.Debug('Sent ProtocolVersion: ' + cversion);
 
@@ -2840,18 +3025,18 @@ export default class RFB extends EventTargetMixin {
             this.dispatchEvent(new CustomEvent(
                 "securityfailure",
                 { detail: { status: this._securityStatus,
-                            reason: reason } }));
+                        reason: reason } }));
 
             return this._fail("Security negotiation failed on " +
-                              this._securityContext +
-                              " (reason: " + reason + ")");
+                this._securityContext +
+                " (reason: " + reason + ")");
         } else {
             this.dispatchEvent(new CustomEvent(
                 "securityfailure",
                 { detail: { status: this._securityStatus } }));
 
             return this._fail("Security negotiation failed on " +
-                              this._securityContext);
+                this._securityContext);
         }
     }
 
@@ -2867,9 +3052,9 @@ export default class RFB extends EventTargetMixin {
         }
 
         const xvpAuthStr = String.fromCharCode(this._rfbCredentials.username.length) +
-                           String.fromCharCode(this._rfbCredentials.target.length) +
-                           this._rfbCredentials.username +
-                           this._rfbCredentials.target;
+            String.fromCharCode(this._rfbCredentials.target.length) +
+            this._rfbCredentials.username +
+            this._rfbCredentials.target;
         this._sock.sendString(xvpAuthStr);
         this._rfbAuthScheme = 2;
         return this._negotiateAuthentication();
@@ -3033,14 +3218,14 @@ export default class RFB extends EventTargetMixin {
             if (serverSupportedTunnelTypes[0].vendor != clientSupportedTunnelTypes[0].vendor ||
                 serverSupportedTunnelTypes[0].signature != clientSupportedTunnelTypes[0].signature) {
                 return this._fail("Client's tunnel type had the incorrect " +
-                                  "vendor or signature");
+                    "vendor or signature");
             }
             Log.Debug("Selected tunnel type: " + clientSupportedTunnelTypes[0]);
             this._sock.send([0, 0, 0, 0]);  // use NOTUNNEL
             return false; // wait until we receive the sub auth count to continue
         } else {
             return this._fail("Server wanted tunnels, but doesn't support " +
-                              "the notunnel type");
+                "the notunnel type");
         }
     }
 
@@ -3101,7 +3286,7 @@ export default class RFB extends EventTargetMixin {
                         return this._initMsg();
                     default:
                         return this._fail("Unsupported tiny auth scheme " +
-                                          "(scheme: " + authType + ")");
+                            "(scheme: " + authType + ")");
                 }
             }
         }
@@ -3136,7 +3321,7 @@ export default class RFB extends EventTargetMixin {
 
             default:
                 return this._fail("Unsupported auth scheme (scheme: " +
-                                  this._rfbAuthScheme + ")");
+                    this._rfbAuthScheme + ")");
         }
     }
 
@@ -3222,19 +3407,24 @@ export default class RFB extends EventTargetMixin {
         // NB(directxman12): these are down here so that we don't run them multiple times
         //                   if we backtrack
         Log.Info("Screen: " + width + "x" + height +
-                  ", bpp: " + bpp + ", depth: " + depth +
-                  ", bigEndian: " + bigEndian +
-                  ", trueColor: " + trueColor +
-                  ", redMax: " + redMax +
-                  ", greenMax: " + greenMax +
-                  ", blueMax: " + blueMax +
-                  ", redShift: " + redShift +
-                  ", greenShift: " + greenShift +
-                  ", blueShift: " + blueShift);
+            ", bpp: " + bpp + ", depth: " + depth +
+            ", bigEndian: " + bigEndian +
+            ", trueColor: " + trueColor +
+            ", redMax: " + redMax +
+            ", greenMax: " + greenMax +
+            ", blueMax: " + blueMax +
+            ", redShift: " + redShift +
+            ", greenShift: " + greenShift +
+            ", blueShift: " + blueShift);
 
         // we're past the point where we could backtrack, so it's safe to call this
         this._setDesktopName(name);
-        this._resize(width, height);
+
+        if (!this._resize(width, height)) {
+            return this._fail("Server sent unsupported framebuffer size: " +
+                width + "x" + height +
+                " (max " + MAX_FB_DIMENSION + ")");
+        }
 
         if (!this._viewOnly) { this._keyboard.grab(); }
 
@@ -3255,6 +3445,8 @@ export default class RFB extends EventTargetMixin {
         //Register pipe based extensions
         initializePrinterRelay(this);
         initializeSmartcardRelay(this);
+        initializeFido2Relay(this);
+        initializeSshAgentRelay(this);
 
         return true;
     }
@@ -3316,6 +3508,8 @@ export default class RFB extends EventTargetMixin {
         encs.push(encodings.pseudoEncodingExtendedClipboard);
         encs.push(encodings.pseudoEncodingKasmDisconnectNotify);
         encs.push(encodings.pseudoEncodingDirectMouse);
+        if (isTouchDevice)
+            encs.push(encodings.pseudoEncodingTouch);
         if (this._hasWebp())
             encs.push(encodings.pseudoEncodingWEBP);
         if (this._enableQOI)
@@ -3331,16 +3525,17 @@ export default class RFB extends EventTargetMixin {
         encs.push(encodings.pseudoEncodingVideoTimeLevel0 + this.videoTime);
         encs.push(encodings.pseudoEncodingVideoOutTimeLevel1 + this.videoOutTime - 1);
         encs.push(encodings.pseudoEncodingVideoScalingLevel0 + this.videoScaling);
-        encs.push(encodings.pseudoEncodingFrameRateLevel10 + this.frameRate - 10);
+        encs.push(frameRateToPseudoEncoding(this.frameRate));
         encs.push(encodings.pseudoEncodingMaxVideoResolution);
 
         // Order is important: first options, then streaming mode
         // encs.push(encodings.pseudoEncodingHardwareProfile0 + this.hwEncoderProfile);
         encs.push(encodings.pseudoEncodingGOP1 + this.gop);
         encs.push(encodings.pseudoEncodingStreamingVideoQualityLevel0 + this.videoStreamQuality);
+
         encs.push(this.streamMode);
 
-	// preferBandwidth choses preset settings. Since we expose all the settings, let's not pass this
+        // preferBandwidth choses preset settings. Since we expose all the settings, let's not pass this
         if (this.preferBandwidth) // must be last - server processes in reverse order
             encs.push(encodings.pseudoEncodingPreferBandwidth);
 
@@ -3388,7 +3583,7 @@ export default class RFB extends EventTargetMixin {
 
             default:
                 return this._fail("Unknown init state (state: " +
-                                  this._rfbInitState + ")");
+                    this._rfbInitState + ")");
         }
     }
 
@@ -3522,27 +3717,32 @@ export default class RFB extends EventTargetMixin {
                 let streamInflator = new Inflator();
                 let textData = null;
 
-                streamInflator.setInput(zlibStream);
-                for (let i = 0; i <= 15; i++) {
-                    let format = 1 << i;
+                try {
+                    streamInflator.setInput(zlibStream);
+                    for (let i = 0; i <= 15; i++) {
+                        let format = 1 << i;
 
-                    if (formats & format) {
+                        if (formats & format) {
 
-                        let size = 0x00;
-                        let sizeArray = streamInflator.inflate(4);
+                            let size = 0x00;
+                            let sizeArray = streamInflator.inflate(4);
 
-                        size |= (sizeArray[0] << 24);
-                        size |= (sizeArray[1] << 16);
-                        size |= (sizeArray[2] << 8);
-                        size |= (sizeArray[3]);
-                        let chunk = streamInflator.inflate(size);
+                            size |= (sizeArray[0] << 24);
+                            size |= (sizeArray[1] << 16);
+                            size |= (sizeArray[2] << 8);
+                            size |= (sizeArray[3]);
+                            let chunk = streamInflator.inflate(size);
 
-                        if (format === extendedClipboardFormatText) {
-                            textData = chunk;
+                            if (format === extendedClipboardFormatText) {
+                                textData = chunk;
+                            }
                         }
                     }
+                    streamInflator.setInput(null);
+                } catch (err) {
+                    streamInflator.setInput(null);
+                    return this._fail("Error decoding data: " + err);
                 }
-                streamInflator.setInput(null);
 
                 if (textData !== null) {
                     let tmpText = "";
@@ -3580,7 +3780,7 @@ export default class RFB extends EventTargetMixin {
         let buffByteLen = 2;
         let textdata = '';
         Log.Info(num + ' Clipboard items recieved.');
-	    Log.Debug('Started clipbooard processing with Client sockjs buffer size ' + this._sock.rQlen);
+        Log.Debug('Started clipbooard processing with Client sockjs buffer size ' + this._sock.rQlen);
 
 
 
@@ -3611,23 +3811,23 @@ export default class RFB extends EventTargetMixin {
                 case "text/plain":
                     mimes.push(mime);
 
-                        if (mime == "text/plain") {
-                            textdata = new TextDecoder().decode(data);
+                    if (mime == "text/plain") {
+                        textdata = new TextDecoder().decode(data);
 
-                            if ((textdata.length > 0) && "\0" === textdata.charAt(textdata.length - 1)) {
-                                textdata = textdata.slice(0, -1);
-                            }
-
-                            Log.Debug("Plain text clipboard recieved and placed in text element, size: " + textdata.length);
-                            this.dispatchEvent(new CustomEvent(
-                                "clipboard",
-                                { detail: { text: textdata } })
-                            );
+                        if ((textdata.length > 0) && "\0" === textdata.charAt(textdata.length - 1)) {
+                            textdata = textdata.slice(0, -1);
                         }
+
+                        Log.Debug("Plain text clipboard recieved and placed in text element, size: " + textdata.length);
+                        this.dispatchEvent(new CustomEvent(
+                            "clipboard",
+                            { detail: { text: textdata } })
+                        );
+                    }
 
                     Log.Info("Processed binary clipboard (ID: " + clipid + ")  of MIME " + mime + " of length " + len);
 
-	            if (!this.clipboardBinary) { continue; }
+                    if (!this.clipboardBinary) { continue; }
 
                     clipItemData[mime] = new Blob([data], { type: mime });
                     break;
@@ -3678,18 +3878,20 @@ export default class RFB extends EventTargetMixin {
         );
     }
 
-    _handle_server_stats_msg() {
+    _handleServerStatsMsg(stats) {
         this._sock.rQskipBytes(3);  // Padding
         const length = this._sock.rQshift32();
-        if (this._sock.rQwait("KASM bottleneck stats", length, 8)) { return false; }
+        if (this._sock.rQwait("KASM " + stats, length, 8)) {
+            return false;
+        }
 
         const text = this._sock.rQshiftStr(length);
 
-        Log.Debug("Received KASM bottleneck stats:");
-        Log.Debug(text);
+        Log.Debug("Received KASM '" + stats + "':");
+        // Log.Debug(text);
         this.dispatchEvent(new CustomEvent(
-            "bottleneck_stats",
-            { detail: { text: text } }));
+            stats,
+            {detail: {text: text}}));
 
         return true;
     }
@@ -3781,6 +3983,64 @@ export default class RFB extends EventTargetMixin {
         return true;
     }
 
+    _handleLatencyMeasurementResponse() {
+        if (this._sock.rQwait("LatencyMeasurement", 7, 1))
+            return false;
+
+        this._sock.rQskipBytes(3);
+        const measurementId = this._sock.rQshift32();
+
+        // Clear in-flight tracker so the next input can send a new request
+        if (this._inflightMeasurementId === measurementId) {
+            this._inflightMeasurementId = null;
+        }
+
+        const idx = this._pendingInputs.findIndex(
+            input => input.measurementId === measurementId
+        );
+
+        if (idx !== -1) {
+            const entry = this._pendingInputs[idx];
+            // Remove the matched entry and all older unmatched entries
+            this._pendingInputs.splice(0, idx + 1);
+
+            this._pendingLatencyRender = {
+                inputTimestamp: entry.timestamp,
+                echoTimestamp: performance.now(),
+                type: entry.type,
+                measurementId: measurementId
+            };
+        }
+
+        return true;
+    }
+
+    _onFrameRendered() {
+        if (!this._pendingLatencyRender)
+            return;
+
+        const now = performance.now();
+        const pending = this._pendingLatencyRender;
+        this._pendingLatencyRender = null;
+
+        if (now - pending.echoTimestamp > 1000)
+            return;
+
+        const totalLatency = now - pending.inputTimestamp;
+        const clientRenderTime = now - pending.echoTimestamp;
+        const networkLatency = totalLatency - clientRenderTime;
+
+        Log.Debug(`[latency] id=${pending.measurementId} type=${pending.type} total=${totalLatency.toFixed(1)}ms network=${networkLatency.toFixed(1)}ms render=${clientRenderTime.toFixed(1)}ms`);
+        this._recordLatencyMeasurement({
+            totalLatency,
+            clientRenderTime,
+            networkLatency,
+            type: pending.type,
+            timestamp: now,
+            measurementId: pending.measurementId
+        });
+    }
+
     _normalMsg() {
         let msgType;
         if (this._FBU.rects > 0) {
@@ -3796,7 +4056,7 @@ export default class RFB extends EventTargetMixin {
                 ret = this._framebufferUpdate();
                 if (ret && !this._enabledContinuousUpdates) {
                     RFB.messages.fbUpdateRequest(this._sock, true, 0, 0,
-                                                 this._fbWidth, this._fbHeight);
+                        this._fbWidth, this._fbHeight);
                 }
                 if (this._trackFrameStats) {
                     RFB.messages.sendFrameStats(this._sock, this._display.fps, this._display.renderMs);
@@ -3832,29 +4092,44 @@ export default class RFB extends EventTargetMixin {
                 }
                 return true;
 
-            case 178: // KASM bottleneck stats
-                return this._handle_server_stats_msg();
+            case messages.msgTypeRequestStats: // KASM bottleneck stats
+                return this._handleServerStatsMsg("bottleneck_stats");
 
-            case 179: // KASM requesting frame stats
+            case messages.msgTypeFrameStats: // KASM requesting frame stats
                 this._trackFrameStats = true;
                 return true;
-
+            case messages.msgTypeNetworkStats:
+                return this._handleServerStatsMsg("network_stats");
+            case messages.msgTypeSystemStats:
+                return this._handleServerStatsMsg("system_stats");
             case 180: // KASM binary clipboard
                 return this._handleBinaryClipboard();
-
-            case 181: // KASM UDP upgrade
-                return this._handleUdpUpgrade();
 
             case 182: // KASM unix relay subscription
                 return this._handleSubscribeUnixRelay();
 
             case 183: // KASM unix relay data
                 return this._handleUnixRelay();
+
+            case messages.msgTypeWebrtc:
+                return this._handleWebRTCSignal();
             case messages.msgTypeServerDisconnect: // KASM disconnect notice
                 return this._handleDisconnectNotify();
 
             case messages.msgTypeForceGameMode:
                 return this._handleForceGameMode();
+
+            case messages.msgTypeLatencyMeasurement:
+                return this._handleLatencyMeasurementResponse();
+
+            case messages.msgTypeTouchSupported:
+                return this._handleTouchSupported();
+
+            case messages.msgTypeTextInputFocus:
+                return this._handleTextInputFocus();
+
+            case messages.msgTypeTextInputFields:
+                return this._handleTextInputFields();
 
             case messages.msgTypeVideoEncoders:
                 return this._handleServerVideoEncoders();
@@ -3887,110 +4162,72 @@ export default class RFB extends EventTargetMixin {
     }
 
     _handleUdpRect(data, frame_id) {
-        let frame = {
+        if (data.length < 12) {
+            Log.Warn('Image channel message too short (' + data.length + ' bytes)');
+            return false;
+        }
+
+        const frame = {
             x: (data[0] << 8) + data[1],
             y: (data[2] << 8) + data[3],
             width: (data[4] << 8) + data[5],
             height: (data[6] << 8) + data[7],
             encoding: parseInt((data[8] << 24) + (data[9] << 16) +
-                                            (data[10] << 8) + data[11], 10)
+                               (data[10] << 8) + data[11], 10)
         };
+
+        if (frame.encoding === encodings.pseudoEncodingImageChannelMarker) {
+            return true;
+        }
+        if (!this._imageRectsSeen) {
+            this._imageRectsSeen = true;
+            this._display.clear();
+        }
 
         switch (frame.encoding) {
             case encodings.pseudoEncodingLastRect:
-                this._display.flip(frame_id, frame.x + 1); //Last Rect message, first 16 bytes contain rect count
+                this._display.flip(frame_id, frame.x + 1);
                 if (this._display.pending())
                     this._display.flush(false);
                 break;
             case encodings.encodingTight:
-                let decoder = this._decoders[encodings.encodingUDP];
                 try {
-                    decoder.decodeRect(frame.x, frame.y,
-                        frame.width, frame.height,
-                        data, this._display,
-                        this._fbDepth, frame_id);
+                    this._decoders[encodings.encodingUDP].decodeRect(
+                        frame.x, frame.y, frame.width, frame.height,
+                        data, this._display, this._fbDepth, frame_id);
                 } catch (err) {
                     this._fail("Error decoding rect: " + err);
                     return false;
                 }
                 break;
+            case encodings.encodingCopyRect: {
+                if (data.length < 16) {
+                    Log.Error('CopyRect image-channel rect too short (' + data.length + ' bytes)');
+                    return false;
+                }
+                const srcX = (data[12] << 8) | data[13];
+                const srcY = (data[14] << 8) | data[15];
+                this._display.copyImage(srcX, srcY,
+                    frame.x, frame.y, frame.width, frame.height, frame_id);
+                break;
+            }
             default:
-                Log.Error("Invalid rect encoding via UDP: " + frame.encoding);
+                Log.Error('Invalid rect encoding via image channel: ' + frame.encoding);
                 return false;
         }
-
         return true;
     }
 
-    _sendUdpUpgrade() {
-        if (this._transitConnectionState == this.TransitConnectionStates.Upgrading) {
-            return;
-        }
-        this._changeTransitConnectionState(this.TransitConnectionStates.Upgrading);
+    _handleWebRTCSignal() {
+        if (this._sock.rQwait('WebRTC sig header', 4, 1)) { return false; }
+        const kind     = this._sock.rQshift8();
+        const screenId = this._sock.rQshift8();
+        const len      = this._sock.rQshift16();
+        if (this._sock.rQwait('WebRTC sig payload', len, 5)) { return false; }
+        const payload = len ? this._sock.rQshiftStr(len) : '';
 
-        let peer = this._udpPeer;
-        let sock = this._sock;
-
-        peer.createOffer().then(function(offer) {
-            return peer.setLocalDescription(offer);
-        }).then(function() {
-            const buff = sock._sQ;
-            const offset = sock._sQlen;
-            const str = Uint8Array.from(Array.from(peer.localDescription.sdp).map(letter => letter.charCodeAt(0)));
-
-            buff[offset] = 181; // msg-type
-            buff[offset + 1] = str.length >> 8; // u16 len
-            buff[offset + 2] = str.length;
-
-            buff.set(str, offset + 3);
-
-            sock._sQlen += 3 + str.length;
-            sock.flush();
-        }).catch(function(reason) {
-            Log.Error("Failed to create offer " + reason);
-            this._changeTransitConnectionState(this.TransitConnectionStates.Tcp);
-            this._udpConnectFailures++;
-        });
-    }
-
-    _sendUdpDowngrade() {
-        this._changeTransitConnectionState(this.TransitConnectionStates.Downgrading);
-        const buff = this._sock._sQ;
-        const offset = this._sock._sQlen;
-
-        buff[offset] = 181; // msg-type
-        buff[offset + 1] = 0; // u16 len
-        buff[offset + 2] = 0;
-
-        this._sock._sQlen += 3;
-        this._sock.flush();
-    }
-
-    _handleUdpUpgrade() {
-        if (this._sock.rQwait("UdpUgrade header", 2, 1)) { return false; }
-        let len = this._sock.rQshift16();
-        if (this._sock.rQwait("UdpUpgrade payload", len, 3)) { return false; }
-
-        const payload = this._sock.rQshiftStr(len);
-
-        let peer = this._udpPeer;
-
-        var response = JSON.parse(payload);
-        Log.Debug("UDP Upgrade recieved from server: " + payload);
-        peer.setRemoteDescription(new RTCSessionDescription(response.answer)).then(function() {
-            var candidate = new RTCIceCandidate(response.candidate);
-            peer.addIceCandidate(candidate).then(function() {
-                Log.Debug("success in addicecandidate");
-            }.bind(this)).catch(function(err) {
-                Log.Error("Failure in addIceCandidate", err);
-                this._changeTransitConnectionState(this.TransitConnectionStates.Failure)
-                this._udpConnectFailures++;
-            }.bind(this));
-        }.bind(this)).catch(function(e) {
-            Log.Error("Failure in setRemoteDescription", e);
-            this._changeTransitConnectionState(this.TransitConnectionStates.Failure)
-            this._udpConnectFailures++;
-        }.bind(this));
+        this._webrtc._dispatchWebRTCSignal(kind, screenId, payload);
+        return true;
     }
 
     _handleSubscribeUnixRelay() {
@@ -4073,12 +4310,98 @@ export default class RFB extends EventTargetMixin {
                 configurations: codecConfigurations
             }
         }));
+
+        return true;
     }
 
     _handleForceGameMode() {
         // No payload — the server is requesting that this client enter game mode.
         // Fire an event so the UI layer can engage pointer lock on the next user gesture.
         this.dispatchEvent(new CustomEvent("gamemodeforced"));
+        return true;
+    }
+
+    _handleTouchSupported() {
+        this._serverSupportsTouch = true;
+        if (isTouchDevice)
+            Log.Info("Server supports touch; " +
+                (this._touchMode === 'native' ? "using native touch events."
+                    : "touch mode setting keeps gesture emulation."));
+        this._updateGestureHandler();
+        return true;
+    }
+
+    remoteToClientPos(x, y) {
+        if (!this._display || !this._canvas)
+            return null;
+
+        const rect = this._canvas.getBoundingClientRect();
+        return {
+            x: rect.left + this._display.clientX(x),
+            y: rect.top + this._display.clientY(y)
+        };
+    }
+
+    _handleTextInputFocus() {
+        if (this._sock.rQwait("TextInputFocus", 21, 1))
+            return false;
+
+        const flags = this._sock.rQshift8();
+        const focused = (flags & 1) !== 0;
+        const tapped = (flags & 2) !== 0;
+        const probe = (flags & 4) !== 0;
+        const touchId = this._sock.rQshift32() >>> 0;
+        const caret = {
+            x: this._sock.rQshift16(),
+            y: this._sock.rQshift16(),
+            w: this._sock.rQshift16(),
+            h: this._sock.rQshift16()
+        };
+        const field = {
+            x: this._sock.rQshift16(),
+            y: this._sock.rQshift16(),
+            w: this._sock.rQshift16(),
+            h: this._sock.rQshift16()
+        };
+
+        Log.Debug("Text input focus " + (focused ? "gained" : "lost") +
+            (tapped ? " (tapped)" : "") + (probe ? " (probe)" : "") +
+            (touchId !== 0 ? " touch=" + touchId : ""));
+
+        if (probe) {
+            return true;
+        }
+
+        this._iosKeyboard?.textInputFocus(focused, tapped, touchId, field);
+        this._textInputFocusGate.textInputFocus({focused, tapped, caret, field});
+
+        return true;
+    }
+
+    _handleTextInputFields() {
+        if (this._sock.rQwait("TextInputFields", 2, 1))
+            return false;
+
+        const count = this._sock.rQshift16();
+
+        // rewind the msg type (1) + count (2) if the field rects are not all in yet
+        if (count > 0 && this._sock.rQwait("TextInputFields", count * 8, 3))
+            return false;
+
+        const fields = [];
+        for (let i = 0; i < count; i++) {
+            fields.push({
+                x: this._sock.rQshift16(),
+                y: this._sock.rQshift16(),
+                w: this._sock.rQshift16(),
+                h: this._sock.rQshift16()
+            });
+        }
+
+        Log.Debug("Text input fields: " + count);
+
+        this._iosKeyboard?.textInputFields?.(fields);
+        this._textInputFocusGate.textInputFields(fields);
         return true;
     }
 
@@ -4137,7 +4460,7 @@ export default class RFB extends EventTargetMixin {
                 this._FBU.width    = (hdr[4] << 8) + hdr[5];
                 this._FBU.height   = (hdr[6] << 8) + hdr[7];
                 this._FBU.encoding = parseInt((hdr[8] << 24) + (hdr[9] << 16) +
-                                              (hdr[10] << 8) + hdr[11], 10);
+                    (hdr[10] << 8) + hdr[11], 10);
             }
 
             if (!this._handleRect()) {
@@ -4218,7 +4541,7 @@ export default class RFB extends EventTargetMixin {
             rgba = new Array(w * h * bytesPerPixel);
 
             if (this._sock.rQwait("VMware cursor classic encoding",
-                                  (w * h * bytesPerPixel) * 2, 2)) {
+                (w * h * bytesPerPixel) * 2, 2)) {
                 return false;
             }
 
@@ -4246,7 +4569,7 @@ export default class RFB extends EventTargetMixin {
                     rgba[(pixel * bytesPerPixel) + 3 ] = 0xff; //a
 
                 } else if ((andMask[pixel] & PIXEL_MASK) ==
-                           PIXEL_MASK) {
+                    PIXEL_MASK) {
                     //Only screen value matters, no mouse colouring
                     if (xorMask[pixel] == 0) {
                         //Transparent pixel
@@ -4256,7 +4579,7 @@ export default class RFB extends EventTargetMixin {
                         rgba[(pixel * bytesPerPixel) + 3 ] = 0x00;
 
                     } else if ((xorMask[pixel] & PIXEL_MASK) ==
-                               PIXEL_MASK) {
+                        PIXEL_MASK) {
                         //Inverted pixel, not supported in browsers.
                         //Fully opaque instead.
                         rgba[(pixel * bytesPerPixel)     ] = 0x00;
@@ -4281,10 +4604,10 @@ export default class RFB extends EventTargetMixin {
                 }
             }
 
-        //Alpha cursor.
+            //Alpha cursor.
         } else if (cursorType == 1) {
             if (this._sock.rQwait("VMware cursor alpha encoding",
-                                  (w * h * 4), 2)) {
+                (w * h * 4), 2)) {
                 return false;
             }
 
@@ -4301,7 +4624,7 @@ export default class RFB extends EventTargetMixin {
 
         } else {
             Log.Warn("The given cursor type is not supported: "
-                      + cursorType + " given.");
+                + cursorType + " given.");
             return false;
         }
 
@@ -4326,7 +4649,7 @@ export default class RFB extends EventTargetMixin {
                 // Also update the visual cursor so it tracks the server position.
                 const canvasBounds = this._canvas.getBoundingClientRect();
                 this._cursor.move(x * scale + canvasBounds.left,
-                                  y * scale + canvasBounds.top);
+                    y * scale + canvasBounds.top);
             } else {
                 this._mousePos = { x: x, y: y };
             }
@@ -4421,11 +4744,12 @@ export default class RFB extends EventTargetMixin {
         this._sock.rQskipBytes(1);  // number-of-screens
         this._sock.rQskipBytes(3);  // padding
 
+        const screenRects = [];
         for (let i = 0; i < numberOfScreens; i += 1) {
             // Save the id and flags of the first screen
             let sI = this._sock.rQshift32();    // id
-            let x = this._sock.rQshift16();                       // width
-            let y = this._sock.rQshift16();                       // height
+            let x = this._sock.rQshift16();                       // x position
+            let y = this._sock.rQshift16();                       // y position
             let w = this._sock.rQshift16();                       // width
             let h = this._sock.rQshift16();                       // height
             if (i == 0) {
@@ -4436,8 +4760,10 @@ export default class RFB extends EventTargetMixin {
             }
 
             this._display.applyServerResolution(w, h, i);
+            screenRects.push({ x: x, y: y, width: w, height: h });
             Log.Debug(`Server reported screen ${sI} with resolution ${w}x${h} at ${x}x${y}`);
         }
+        this._display.applyServerScreenRects(screenRects);
 
         /*
          * The x-position indicates the reason for the change:
@@ -4470,7 +4796,7 @@ export default class RFB extends EventTargetMixin {
                     break;
             }
             Log.Warn("Server did not accept the resize request: "
-                     + msg);
+                + msg);
         } else {
             this._resize(this._FBU.width, this._FBU.height);
         }
@@ -4496,31 +4822,10 @@ export default class RFB extends EventTargetMixin {
         }
 
         try {
-            if (this._transitConnectionState == this.TransitConnectionStates.Udp || this._transitConnectionState == this.TransitConnectionStates.Failure) {
-                if (this._transitConnectionState == this.TransitConnectionStates.Udp) {
-                    Log.Warn("Implicit UDP Transit Failure, TCP rects recieved while in UDP mode.")
-                    this._udpTransitFailures++;
-                }
-                this._changeTransitConnectionState(this.TransitConnectionStates.Tcp);
-                this._display.clear();
-                if (this._useUdp) {
-                    if (this._udpConnectFailures < 3 && this._udpTransitFailures < 3) {
-                        setTimeout(function() {
-                            Log.Warn("Attempting to connect via UDP again after failure.")
-                            this.enableWebRTC = true;
-                        }.bind(this), 3000);
-                    } else {
-                        Log.Warn("UDP connection failures exceeded limit, remaining on TCP transit.")
-                    }
-                }
-            } else if (this._transitConnectionState == this.TransitConnectionStates.Downgrading) {
-                this._display.clear();
-                this._changeTransitConnectionState(this.TransitConnectionStates.Tcp);
-            }
             return decoder.decodeRect(this._FBU.x, this._FBU.y,
-                                      this._FBU.width, this._FBU.height,
-                                      this._sock, this._display,
-                                      this._fbDepth, this._FBU.frame_id);
+                this._FBU.width, this._FBU.height,
+                this._sock, this._display,
+                this._fbDepth, this._FBU.frame_id);
         } catch (err) {
             this._fail("Error decoding rect: " + err);
             return false;
@@ -4531,10 +4836,21 @@ export default class RFB extends EventTargetMixin {
         if (!this._enabledContinuousUpdates) { return; }
 
         RFB.messages.enableContinuousUpdates(this._sock, true, 0, 0,
-                                             this._fbWidth, this._fbHeight);
+            this._fbWidth, this._fbHeight);
+    }
+
+    _validateDimensions(width, height) {
+        return width > 0 && width <= MAX_FB_DIMENSION &&
+            height > 0 && height <= MAX_FB_DIMENSION;
     }
 
     _resize(width, height) {
+        if (!this._validateDimensions(width, height)) {
+            Log.Warn("Rejecting resize to " + width + "x" + height +
+                " (max " + MAX_FB_DIMENSION + ")");
+            return false;
+        }
+
         this._fbWidth = width;
         this._fbHeight = height;
 
@@ -4543,8 +4859,11 @@ export default class RFB extends EventTargetMixin {
         // Adjust the visible viewport based on the new dimensions
         this._updateClip();
         this._updateScale();
+        this._webrtc._layoutWebRTCVideos();
 
         this._updateContinuousUpdates();
+
+        return true;
     }
 
     _xvpOp(ver, op) {
@@ -4595,8 +4914,8 @@ export default class RFB extends EventTargetMixin {
         }
         const image = this._shouldShowDotCursor() ? RFB.cursors.dot : this._cursorImage;
         this._cursor.change(image.rgbaPixels,
-                            image.hotx, image.hoty,
-                            image.w, image.h
+            image.hotx, image.hoty,
+            image.w, image.h
         );
     }
 
@@ -4710,6 +5029,26 @@ RFB.messages = {
         sock.flush();
     },
 
+    touchEvent(sock, id, type, x, y) {
+        const buff = sock._sQ;
+        const offset = sock._sQlen;
+
+        // Wire format: type(1) + id(4, BE) + x(2, BE) + y(2, BE)
+        buff[offset]     = messages.msgTypeTouchEvent;
+        buff[offset + 1] = type & 0xff;
+        buff[offset + 2] = (id >>> 24) & 0xff;
+        buff[offset + 3] = (id >>> 16) & 0xff;
+        buff[offset + 4] = (id >>> 8) & 0xff;
+        buff[offset + 5] = id & 0xff;
+        buff[offset + 6] = (x >> 8) & 0xff;
+        buff[offset + 7] = x & 0xff;
+        buff[offset + 8] = (y >> 8) & 0xff;
+        buff[offset + 9] = y & 0xff;
+
+        sock._sQlen += 10;
+        sock.flush();
+    },
+
     keepAlive(sock) {
         const buff = sock._sQ;
         const offset = sock._sQlen;
@@ -4717,6 +5056,24 @@ RFB.messages = {
         buff[offset] = messages.msgTypeKeepAlive;
 
         sock._sQlen += 1;
+        sock.flush();
+    },
+
+    latencyMeasurementRequest(sock, measurementId) {
+        const buff = sock._sQ;
+        const offset = sock._sQlen;
+
+        buff[offset] = messages.msgTypeLatencyMeasurement;
+        buff[offset + 1] = 0;
+        buff[offset + 2] = 0;
+        buff[offset + 3] = 0;
+
+        buff[offset + 4] = (measurementId >> 24) & 0xff;
+        buff[offset + 5] = (measurementId >> 16) & 0xff;
+        buff[offset + 6] = (measurementId >> 8) & 0xff;
+        buff[offset + 7] = measurementId & 0xff;
+
+        sock._sQlen += 8;
         sock.flush();
     },
 
@@ -4760,9 +5117,9 @@ RFB.messages = {
             let text = encodeUTF8(inData[i] + "\0");
 
             dataToDeflate.push( (text.length >> 24) & 0xFF,
-                                (text.length >> 16) & 0xFF,
-                                (text.length >>  8) & 0xFF,
-                                (text.length & 0xFF));
+                (text.length >> 16) & 0xFF,
+                (text.length >>  8) & 0xFF,
+                (text.length & 0xFF));
 
             for (let j = 0; j < text.length; j++) {
                 dataToDeflate.push(text.charCodeAt(j));
@@ -4774,7 +5131,7 @@ RFB.messages = {
         // Build data  to send
         let data = new Uint8Array(4 + deflatedData.length);
         data.set(RFB.messages._buildExtendedClipboardFlags([extendedClipboardActionProvide],
-                                                           formats));
+            formats));
         data.set(deflatedData, 4);
 
         RFB.messages.clientCutText(sock, data, true);
@@ -4782,13 +5139,13 @@ RFB.messages = {
 
     extendedClipboardNotify(sock, formats) {
         let flags = RFB.messages._buildExtendedClipboardFlags([extendedClipboardActionNotify],
-                                                              formats);
+            formats);
         RFB.messages.clientCutText(sock, flags, true);
     },
 
     extendedClipboardRequest(sock, formats) {
         let flags = RFB.messages._buildExtendedClipboardFlags([extendedClipboardActionRequest],
-                                                              formats);
+            formats);
         RFB.messages.clientCutText(sock, flags, true);
     },
 
@@ -5056,13 +5413,12 @@ RFB.messages = {
         sock.flush();
     },
 
-    requestStats(sock) {
+    requestStats(sock, msgType) {
         const buff = sock._sQ;
+        if (buff == null) return;
+
         const offset = sock._sQlen;
-
-        if (buff == null) { return; }
-
-        buff[offset] = 178; // msg-type
+        buff[offset] = msgType; // msg-type
 
         buff[offset + 1] = 0; // padding
         buff[offset + 2] = 0; // padding
@@ -5269,7 +5625,7 @@ RFB.cursors = {
         /* eslint-disable indent */
         rgbaPixels: new Uint8Array([
             255, 255, 255, 255,   0,   0,   0, 255, 255, 255, 255, 255,
-              0,   0,   0, 255,   0,   0,   0,   0,   0,   0,  0,  255,
+            0,   0,   0, 255,   0,   0,   0,   0,   0,   0,  0,  255,
             255, 255, 255, 255,   0,   0,   0, 255, 255, 255, 255, 255,
         ]),
         /* eslint-enable indent */

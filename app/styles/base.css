@@ -27,10 +27,12 @@ body {
   background: white url('../images/splash.jpg') no-repeat fixed center;
   height:100%;
   touch-action: none;
+  overscroll-behavior: none;
 }
 
 html {
   height:100%;
+  overscroll-behavior: none;
 }
 
 .noVNC_only_touch.noVNC_hidden {
@@ -206,12 +208,14 @@ select:active {
   margin-top: 3px;
 }
 
-:root:not(.noVNC_touch) input[type=button]:hover:not(:disabled),
-:root:not(.noVNC_touch) input[type=color]:hover:not(:disabled),
-:root:not(.noVNC_touch) input[type=reset]:hover:not(:disabled),
-:root:not(.noVNC_touch) input[type=submit]:hover:not(:disabled),
-:root:not(.noVNC_touch) select:hover:not(:disabled) {
-  background: linear-gradient(to top, rgb(255, 255, 255), rgb(250, 250, 250));
+@media (hover: hover) {
+  input[type=button]:hover:not(:disabled),
+  input[type=color]:hover:not(:disabled),
+  input[type=reset]:hover:not(:disabled),
+  input[type=submit]:hover:not(:disabled),
+  select:hover:not(:disabled) {
+    background: linear-gradient(to top, rgb(255, 255, 255), rgb(250, 250, 250));
+  }
 }
 
 /* ----------------------------------------
@@ -355,15 +359,55 @@ select:active {
   z-index: 1000;
 }
 
-#noVNC_fps_chart {
-  top: 40px;
-  left: auto;
-  right: 0;
-  position: fixed;
-  background: #9fa5a2d4;
-  z-index: 1000;
-  visibility: hidden;
-  display: flex;
+/* Statistics overlays must not intercept session mouse or touch input. */
+#noVNC_connection_stats,
+#noVNC_charts_container {
+    pointer-events: none;
+}
+
+/* Create a container for all charts */
+#noVNC_charts_container {
+    position: fixed;
+    top: 40px;
+    right: 0;
+    display: flex;
+    flex-direction: column;
+    width: 300px;
+    max-width: 100vw;
+    gap: 10px; /* spacing between charts */
+    z-index: 1000;
+    visibility: hidden;
+}
+
+#noVNC_charts_container.visible {
+    visibility: visible;
+}
+
+/* Simplified chart styles */
+#noVNC_fps_chart,
+#noVNC_rtt_chart,
+#noVNC_jitter_chart,
+#noVNC_bandwidth_chart {
+    background: #9fa5a2d4;
+    display: flex;
+    flex-direction: column;
+}
+
+#noVNC_charts_container svg {
+    display: block;
+    width: 100%;
+    height: 100px;
+}
+
+/* A second chart stacked over the first (same size, independent scale) */
+.noVNC_chart_stack {
+    position: relative;
+}
+
+#noVNC_charts_container svg.noVNC_chart_overlay {
+    position: absolute;
+    bottom: 0;
+    left: 0;
 }
 
 /* ----------------------------------------
@@ -437,14 +481,14 @@ select:active {
   z-index: -1;
   cursor: pointer;
   border-radius: 5px;
-  background-image: url("../images/handle_bg.svg");
+  background-image: var(--noVNC-control-bar-handle-background, none);
   background-repeat: no-repeat;
   background-position: right;
 }
 #noVNC_control_bar_handle:after {
   content: "";
   transition: transform 0.5s ease-in-out;
-  background: url("../images/handle.svg");
+  background-image: var(--noVNC-control-bar-handle, none);
   background-repeat: no-repeat;
   background-position: center;
   position: absolute;
@@ -560,14 +604,23 @@ select:active {
 }
 /* Android browsers don't properly update hover state if touch events
  * are intercepted, but focus should be safe to display */
-:root:not(.noVNC_touch) .noVNC_button.noVNC_selected:hover,
 .noVNC_button.noVNC_selected:focus {
   border-color: rgba(0, 0, 0, 0.4);
   background: rgba(153, 151, 157, 0.68);
 }
-:root:not(.noVNC_touch) .noVNC_button_div:hover,
 .noVNC_button_div:focus {
   background: rgba(255, 255, 255, 0.2);
+}
+
+@media (hover: hover) {
+  .noVNC_button.noVNC_selected:hover {
+    border-color: rgba(0, 0, 0, 0.4);
+    background: rgba(153, 151, 157, 0.68);
+  }
+
+  .noVNC_button_div:hover {
+    background: rgba(255, 255, 255, 0.2);
+  }
 }
 .noVNC_button.noVNC_hidden {
   display: none;
@@ -646,7 +699,7 @@ select:active {
 
 }
 .noVNC_expander::before {
-  content: url("../images/expander.svg");
+  content: var(--noVNC-control-bar-expander, "");
   display: inline-block;
   margin-right: 5px;
   transition: 0.2s ease-in-out;
@@ -914,15 +967,24 @@ select:active {
 }
 
 #noVNC_keyboardinput {
-  width: 0px;
-  height: 0px;
-  background-color: #fff0;
-  color: rgba(5, 5, 5, 0);
+  width: 1px;
+  height: 1px;
+  background-color: transparent;
+  color: transparent;
   border: 0;
+  padding: 0;
+  margin: 0;
+  outline: none;
+  resize: none;
+  overflow: hidden;
   position: absolute;
   left: 35%;
   top: 40%;
-  z-index: -1;
+  z-index: 10;
+  opacity: 0;
+  font-size: 16px;
+  caret-color: transparent;
+  pointer-events: none;
 }
 
 /*Default noVNC logo.*/
@@ -937,7 +999,7 @@ select:active {
 
 .noVNC_logo {
   color:yellow;
-  font-family: 'Orbitron', 'OrbitronTTF', sans-serif;
+  font-family: var(--noVNC-control-panel-font-family, sans-serif);
   line-height:90%;
   text-shadow: 0.1em 0.1em 0 black;
   margin-bottom: 0px;
@@ -977,6 +1039,7 @@ body {
   right: 5%;
   z-index: 100000;
   cursor: pointer;
+  pointer-events: none;
 }
 
 .keyboard-controls .buttons {
@@ -1012,38 +1075,38 @@ body {
 }
 
 .keyboard-controls .button.ctrl {
-  background-image: url("../images/ctrl.svg");
+  background-image: var(--noVNC-keyboard-control-ctrl, none);
   background-size: contain;
 }
 
 .keyboard-controls .button.alt {
-  background-image: url("../images/alt.svg");
+  background-image: var(--noVNC-keyboard-control-alt, none);
   background-size: contain;
 }
 
 .keyboard-controls .button.windows {
   background-size: contain;
-  background-image: url("../images/windows.svg");
+  background-image: var(--noVNC-keyboard-control-windows, none);
 }
 
 .keyboard-controls .button.tab {
   background-size: contain;
-  background-image: url("../images/tab.svg");
+  background-image: var(--noVNC-keyboard-control-tab, none);
 }
 
 .keyboard-controls .button.escape {
   background-size: contain;
-  background-image: url("../images/esc.svg");
+  background-image: var(--noVNC-keyboard-control-escape, none);
 }
 
 .keyboard-controls .button.ctrlaltdel {
   background-size: contain;
-  background-image: url("../images/ctrlaltdel.svg");
+  background-image: var(--noVNC-keyboard-control-ctrl-alt-del, none);
 }
 
 .keyboard-controls .button.keyboard {
   background-size: contain;
-  background-image: url("../images/keyboard.svg");
+  background-image: var(--noVNC-keyboard-control-keyboard, none);
 }
 
 .keyboard-controls .button.selected {
@@ -1053,6 +1116,7 @@ body {
 .keyboard-controls.is-visible {
   display: flex;
   flex-direction: column;
+  pointer-events: auto;
 }
 
 .keyboard-controls.is-open .button.handle {

@@ -43,12 +43,14 @@ import RFB from "../core/rfb.js";
 import { MouseButtonMapper, XVNC_BUTTONS } from "../core/mousebuttonmapper.js";
 import * as WebUtil from "./webutil.js";
 import { uuidv4 } from '../core/util/strings.js';
+import BasicChart from '../core/chart.js';
 import {
     UI_SETTINGS_STREAM_MODE_QUALITY_SETTINGS_GROUPS,
     UI_SETTINGS_CONTROL_ID as UI_SETTINGS,
-    UI_FPS_CHART, FPS
+    FPS
 } from './constants.js';
 import {encodings} from "../core/encodings.js";
+import { normalizeFrameRate } from "../core/util/frame-rate.js";
 import CodecDetector, {CODEC_VARIANT_NAMES, preferredCodecs} from "../core/codecs";
 import { perfLogger } from '../core/util/performance-logger.js';
 
@@ -67,6 +69,11 @@ const UI = {
 
     statusTimeout: null,
     hideKeyboardTimeout: null,
+    textInputFocusHideTimeout: null,
+    textInputCaret: null,
+    textInputPanY: 0,
+    textInputViewportHandler: null,
+    textInputSuppressed: false,
     idleControlbarTimeout: null,
     closeControlbarTimeout: null,
 
@@ -91,7 +98,14 @@ const UI = {
     currentDisplay: null,
     displayWindows: new Map([['primary', 'primary']]),
     registeredWindows: new Map([['primary', 'primary']]),
-    fpsChartTicks: [],
+    STATS_INTERVAL_MS: 5000,
+    fpsChart: null,
+    enhancedMetrics: false,
+    bandwidthChart: null,
+    capacityChart: null,
+    lastRxSample: null,
+    jitterChart: null,
+    rttChart: null,
 
     monitorDragOk: false,
     monitorStartX: 0,
@@ -103,6 +117,24 @@ const UI = {
     },
     codecDetector: null,
     forcedCodecs: [],
+    controlPanelAssetsModule: null,
+
+    getControlPanelAssetsModule() {
+        if (!UI.controlPanelAssetsModule) {
+            UI.controlPanelAssetsModule = import('./control-panel-assets.js');
+        }
+        return UI.controlPanelAssetsModule;
+    },
+
+    loadControlPanelAssets() {
+        return UI.getControlPanelAssetsModule()
+            .then(module => module.applyControlPanelAssets());
+    },
+
+    loadKeyboardControlAssets() {
+        return UI.getControlPanelAssetsModule()
+            .then(module => module.applyKeyboardControlAssets());
+    },
 
     prime: async () => {
         await WebUtil.initSettings();
@@ -132,29 +164,19 @@ const UI = {
             return;
         }
 
+        if (!WebUtil.isInsideKasmVDI() || WebUtil.getConfigVar('show_control_bar')) {
+            UI.loadControlPanelAssets()
+                .catch(err => Log.Error(`Couldn't load control panel assets: ${err}`));
+        } else {
+            document.getElementById('noVNC_control_bar_anchor').style.display = 'none';
+        }
+
         // Initialize settings then apply quality presents
         UI.initSettings();
         UI.updateQuality();
 
         // Translate the DOM
         l10n.translateDOM();
-
-        fetch('./package.json')
-            .then((response) => {
-                if (!response.ok) {
-                    throw Error("" + response.status + " " + response.statusText);
-                }
-                return response.json();
-            })
-            .then((packageInfo) => {
-                Array.from(document.getElementsByClassName('noVNC_version')).forEach(el => el.innerText = packageInfo.version);
-            })
-            .catch((err) => {
-                Log.Error("Couldn't fetch package.json: " + err);
-                Array.from(document.getElementsByClassName('noVNC_version_wrapper'))
-                    .concat(Array.from(document.getElementsByClassName('noVNC_version_separator')))
-                    .forEach(el => el.style.display = 'none');
-            });
 
         // Adapt the interface for touch screen devices
         if (isTouchDevice) {
@@ -203,6 +225,10 @@ const UI = {
         }, "*");
 
         window.addEventListener("message", (e) => {
+            if (e.source !== window.parent) {
+                return;
+            }
+
             if (typeof e.data !== "object" || !e.data.action) {
                 return;
             }
@@ -330,9 +356,12 @@ const UI = {
         UI.initSetting('prefer_local_cursor', true);
         UI.initSetting('toggle_control_panel', false);
         UI.initSetting('enable_perf_stats', false);
+        UI.initSetting('enable_latency_stats', false);
         UI.initSetting('enable_threading', true);
         UI.initSetting('virtual_keyboard_visible', false);
         UI.initSetting('enable_ime', false);
+        UI.initSetting('touch_mode', 'native');
+        UI.initSetting('auto_keyboard', true);
         UI.initSetting('enable_webrtc', false);
         UI.initSetting('enable_hidpi', false);
         UI.initSetting('fallback_image_mode', false);
@@ -624,6 +653,7 @@ const UI = {
         UI.addClickHandle('noVNC_settings_button', UI.toggleSettingsPanel);
 
         document.getElementById("noVNC_setting_enable_perf_stats").addEventListener('click', UI.showStats);
+        document.getElementById("noVNC_setting_enable_latency_stats").addEventListener('click', UI.toggleLatencyStats);
         document.getElementById("noVNC_setting_enable_threading").addEventListener('click', UI.threading);
         document.getElementById("noVNC_auto_placement").addEventListener('change', UI.setAutoPlacement);
 
@@ -701,6 +731,10 @@ const UI = {
         UI.addSettingChangeHandler('virtual_keyboard_visible', UI.toggleKeyboardControls);
         UI.addSettingChangeHandler('enable_ime');
         UI.addSettingChangeHandler('enable_ime', UI.toggleIMEMode);
+        UI.addSettingChangeHandler('auto_keyboard');
+        UI.addSettingChangeHandler('auto_keyboard', UI.updateAutoKeyboard);
+        UI.addSettingChangeHandler('touch_mode');
+        UI.addSettingChangeHandler('touch_mode', UI.updateTouchMode);
         UI.addSettingChangeHandler('enable_webrtc');
         UI.addSettingChangeHandler('enable_webrtc', UI.toggleWebRTC);
         UI.addSettingChangeHandler('enable_hidpi');
@@ -774,10 +808,7 @@ const UI = {
         document.documentElement.classList.remove("noVNC_disconnected");
 
         const transitionElem = document.getElementById("noVNC_transition_text");
-        if (WebUtil.isInsideKasmVDI())
-        {
-            parent.postMessage({ action: 'connection_state', value: state}, '*' );
-        }
+        UI.sendMessage('connection_state', state);
 
         switch (state) {
             case 'init':
@@ -836,30 +867,57 @@ const UI = {
     },
 
     showStats() {
-        // Clear any existing interval first
+        // Read checkbox state directly and save it
+        const perfStatsToggle = document.getElementById('noVNC_setting_enable_perf_stats');
+        const enableStats = perfStatsToggle ? perfStatsToggle.checked : false;
+        UI.saveSetting('enable_perf_stats');
+
+        if (!enableStats)
+            UI.lastRxSample = null;
+
+        const showPanel = enableStats && !UI.enhancedMetrics;
+        document.getElementById("noVNC_connection_stats")?.style.setProperty("visibility", showPanel ? "visible" : "hidden");
+        document.getElementById("noVNC_charts_container")?.classList.toggle('visible', showPanel);
+
+        ["noVNC_fps_chart", "noVNC_rtt_chart", "noVNC_jitter_chart", "noVNC_bandwidth_chart"].forEach((id) => {
+            document.getElementById(id)?.style.setProperty("display", showPanel ? "flex" : "none");
+        });
+
+        UI.updateStatsPolling();
+    },
+
+    updateStatsPolling() {
         if (UI.statsInterval) {
             clearInterval(UI.statsInterval);
             UI.statsInterval = null;
         }
 
-        // Read checkbox state directly and save it
-        const perfStatsToggle = document.getElementById('noVNC_setting_enable_perf_stats');
-        const enable_stats = perfStatsToggle ? perfStatsToggle.checked : false;
-        // WebUtil.writeSetting('enable_perf_stats', enable_stats);
-        UI.saveSetting('enable_perf_stats');
-
-        if (enable_stats) {
-            document.getElementById("noVNC_connection_stats").style.visibility = "visible";
-            document.getElementById("noVNC_fps_chart").style.visibility = 'visible';
-            UI.statsInterval = setInterval(function() {
-                if (UI.rfb !== undefined) {
+        if (UI.getSetting('enable_perf_stats') || UI.enhancedMetrics) {
+            UI.statsInterval = setInterval(function () {
+                if (UI.rfb) {
                     UI.rfb.requestBottleneckStats();
                 }
-            }  , 5000);
-        } else {
-            document.getElementById("noVNC_connection_stats").style.visibility = "hidden";
-            document.getElementById("noVNC_fps_chart").style.visibility = 'hidden';
+            }, UI.STATS_INTERVAL_MS);
         }
+    },
+
+    updateEnhancedMetrics() {
+        if (UI.enhancedMetrics)
+            UI.forceSetting('enable_latency_stats', false, false);
+
+        UI.showStats();
+        if (UI.rfb) {
+            UI.rfb.enableInputLatencyMeasurement(UI.getSetting('enable_latency_stats') || UI.enhancedMetrics);
+        }
+    },
+
+    toggleLatencyStats() {
+        UI.saveSetting('enable_latency_stats');
+        if (!UI.rfb)
+            return;
+
+        const enabled = document.getElementById('noVNC_setting_enable_latency_stats').checked;
+        UI.rfb.enableInputLatencyMeasurement(enabled || UI.enhancedMetrics);
     },
 
     threading() {
@@ -922,10 +980,11 @@ const UI = {
 
         const isImageMode = mode === encodings.pseudoEncodingStreamingModeJpegWebp;
         if (!isImageMode) {
-            const config = configuration || UI.rfb?.videoCodecConfigurations[mode];
+            const videoCodecConfigurations = UI.rfb?.videoCodecConfigurations;
+            const config = configuration || videoCodecConfigurations?.[mode];
 
             if (WebUtil.isInsideKasmVDI()) {
-                const settingValue = UI.rfb?.videoCodecConfigurations[mode].presets;
+                const settingValue = videoCodecConfigurations?.[mode]?.presets;
                 if (settingValue) {
                     const quality = parseInt(WebUtil.readSetting('video_quality'));
                     const curQualityValue = parseInt(UI.getSetting(UI_SETTINGS.VIDEO_STREAM_QUALITY));
@@ -1058,7 +1117,7 @@ const UI = {
 
         if (preferredMatch.length > 0) {
             if (result === encodings.pseudoEncodingStreamingModeJpegWebp) {
-                result = Math.min(...preferredMatch);
+                result = preferredMatch[0];
             }
         }
 
@@ -1159,9 +1218,7 @@ const UI = {
     openControlbar() {
         document.getElementById('noVNC_control_bar')
             .classList.add("noVNC_open");
-        if (WebUtil.isInsideKasmVDI()) {
-             parent.postMessage({ action: 'control_open', value: 'Control bar opened'}, '*' );
-        }
+        UI.sendMessage('control_open', 'Control bar opened');
     },
 
     closeControlbar() {
@@ -1171,9 +1228,7 @@ const UI = {
         if (UI.rfb) {
             UI.rfb.focus();
         }
-        if (WebUtil.isInsideKasmVDI()) {
-             parent.postMessage({ action: 'control_close', value: 'Control bar closed'}, '*' );
-        }
+        UI.sendMessage('control_close', 'Control bar closed');
     },
 
     toggleControlbar() {
@@ -1413,6 +1468,7 @@ const UI = {
         if (val === null) {
             val = WebUtil.readSetting(name, defVal);
         }
+        val = UI.sanitizeSetting(name, val);
         WebUtil.setSetting(name, val);
         UI.updateSetting(name);
         return val;
@@ -1420,6 +1476,7 @@ const UI = {
 
     // Set the new value, update and disable form control setting
     forceSetting(name, val, disable=true) {
+        val = UI.sanitizeSetting(name, val);
         WebUtil.setSetting(name, val);
         UI.updateSetting(name);
         if (disable) {
@@ -1459,6 +1516,18 @@ const UI = {
         }
     },
 
+    // Ensure settings stay within supported bounds
+    sanitizeSetting(name, value) {
+        switch (name) {
+            case 'framerate':
+            case 'framerate_image_mode':
+            case 'framerate_streaming_mode':
+                return String(normalizeFrameRate(value, FPS.MIN));
+            default:
+                return value;
+        }
+    },
+
     // Save control setting to cookie
     saveSetting(name) {
         const ctrl = document.getElementById('noVNC_setting_' + name);
@@ -1470,6 +1539,13 @@ const UI = {
             val = ctrl.options[ctrl.selectedIndex].value;
         } else {
             val = ctrl.value;
+        }
+        const sanitized = UI.sanitizeSetting(name, val);
+        if (sanitized !== val) {
+            if (ctrl && typeof ctrl.value !== 'undefined') {
+                ctrl.value = sanitized;
+            }
+            val = sanitized;
         }
         WebUtil.writeSetting(name, val);
         Log.Debug("Setting saved '" + name + "=" + val + "'");
@@ -1490,8 +1566,12 @@ const UI = {
                 val = true;
             }
         }
-
-        return val;
+        const sanitized = UI.sanitizeSetting(name, val);
+        const currentStr = (val === null || typeof val === 'undefined') ? null : String(val);
+        if (sanitized !== val && sanitized !== currentStr) {
+            WebUtil.writeSetting(name, sanitized);
+        }
+        return sanitized;
     },
 
     getSettingElement(name) {
@@ -1687,7 +1767,7 @@ const UI = {
     clipboardReceive(e) {
         if (UI.rfb.clipboardDown) {
            var curvalue = document.getElementById('noVNC_clipboard_text').value;
-           if (curvalue != e.detail.text) {
+           if (curvalue !== e.detail.text) {
                Log.Debug(">> UI.clipboardReceive: " + e.detail.text.substr(0, 40) + "...");
                document.getElementById('noVNC_clipboard_text').value = e.detail.text;
                Log.Debug("<< UI.clipboardReceive");
@@ -1695,70 +1775,129 @@ const UI = {
        }
     },
 
-    generateFpsChartPath() {
-      if (this.fpsChartTicks.length === 0) {
-            return '';
-        }
-
-        const stepX = UI_FPS_CHART.WIDTH / (UI_FPS_CHART.MAX_POINTS - 1);
-        const scaleY = UI_FPS_CHART.HEIGHT / UI_FPS_CHART.MAX_FPS_VALUE;
-
-        let d = `M 0 ${UI_FPS_CHART.HEIGHT}`;
-
-        for (let i = 0; i < UI.fpsChartTicks.length; i++) {
-            const x = i * stepX;
-            const y = UI_FPS_CHART.HEIGHT - UI.fpsChartTicks[i] * scaleY;
-            d += ` L ${x} ${y}`;
-        }
-
-
-        d += ` L ${(UI.fpsChartTicks.length - 1) * stepX} ${UI_FPS_CHART.HEIGHT} L 0 ${UI_FPS_CHART.HEIGHT} Z`;
-
-        return d;
-    },
-
-    updateFpsChart(fpsValue) {
-        UI.fpsChartTicks.push(fpsValue);
-
-        if (UI.fpsChartTicks.length > UI_FPS_CHART.MAX_POINTS) {
-            UI.fpsChartTicks.shift();
-        }
-        const path = document.getElementById('noVNC_fps_chart_path');
-        if (path) {
-            path.setAttribute('d', UI.generateFpsChartPath());
-        }
-
-        if (UI.fpsChartTicks.length > 0) {
-            const max = Math.max(...UI.fpsChartTicks);
-            const min = Math.min(...UI.fpsChartTicks);
-            const avg = UI.fpsChartTicks.reduce((a, b) => a + b, 0) / UI.fpsChartTicks.length;
-            document.getElementById('noVNC_fps_chart_max').textContent = `Max: ${max.toFixed(1)}`;
-            document.getElementById('noVNC_fps_chart_min').textContent = `Min: ${min.toFixed(1)}`;
-            document.getElementById('noVNC_fps_chart_avg').textContent = `Avg: ${avg.toFixed(1)}`;
-        }
-    },
-
     //received bottleneck stats
-    bottleneckStatsRecieve(e) {
-        if (UI.rfb) {
-            try {
-                let obj = JSON.parse(e.detail.text);
-                let fps = UI.rfb.statsFps;
-                document.getElementById("noVNC_connection_stats").innerHTML = "CPU: " + obj[0] + "/" + obj[1] + " | Network: " + obj[2] + "/" + obj[3] + " | FPS: " + UI.rfb.statsFps + " Dropped FPS: " + UI.rfb.statsDroppedFps;
-                UI.updateFpsChart(Number(fps));
-                console.log(e.detail.text);
-            } catch (err) {
-                console.log('Invalid bottleneck stats recieved from server.')
+    bottleneckStatsReceive(e) {
+        if (!UI.rfb)
+            return;
+
+        try {
+            Log.Debug(e.detail.text);
+            let obj = JSON.parse(e.detail.text);
+            let fps = UI.rfb.statsFps;
+            const bottleneckStats = UI.getSetting('enable_perf_stats');
+            if (bottleneckStats) {
+                document.getElementById("noVNC_connection_stats").textContent = "CPU: " + obj[0] + "/" + obj[1] + " | Network: " + obj[2] + "/" + obj[3] + " | FPS: " + UI.rfb.statsFps + " Dropped FPS: " + UI.rfb.statsDroppedFps;
+                if (UI.fpsChart) {
+                    UI.fpsChart.update(Number(fps));
+                }
+            }
+
+            if (bottleneckStats || UI.enhancedMetrics)
+                UI.sendMessage("bottleneck_stats", {stats: obj, fps: fps, droppedFps: UI.rfb.statsDroppedFps});
+
+        } catch (err) {
+            console.log('Invalid bottleneck stats received from server.')
+        }
+    },
+
+    inputLatencyReceive(e) {
+        const d = e.detail;
+
+        if (UI.enhancedMetrics) {
+            UI.sendMessage('input_latency', {
+                latest: d.latest,
+                average: d.average,
+                min: d.min,
+                max: d.max,
+                p50: d.p50,
+                p95: d.p95,
+                p99: d.p99,
+                networkAvg: d.networkAvg,
+                networkP95: d.networkP95,
+                renderAvg: d.renderAvg,
+                renderP95: d.renderP95
+            });
+        }
+
+        if (UI.getSetting('enable_latency_stats')) {
+            const stats = document.getElementById("noVNC_connection_stats");
+            if (stats) {
+                const tag = " | Latency: " + d.latest.toFixed(1) + "ms (min " + d.min.toFixed(1) + "ms, p95 " + d.p95.toFixed(1) + "ms)";
+                if (stats.style.visibility === "visible") {
+                    stats.innerHTML = stats.innerHTML.replace(/ \| Latency:.*$/, '') + tag;
+                }
             }
         }
     },
 
-    popupMessage: function(msg, secs) {
-        if (!secs){
+    networkStatsReceive(e) {
+        if (!UI.rfb)
+            return;
+
+        try {
+            const [jitter, rtt, bandwidth] = JSON.parse(e.detail.text);
+
+            if (UI.getSetting('enable_perf_stats')) {
+
+                const updateChart = (chart, value) => {
+                    if (chart && value !== undefined) {
+                        chart.update(Number(value));
+                    }
+                };
+
+                updateChart(UI.jitterChart, jitter);
+                updateChart(UI.rttChart, rtt);
+
+                const now = performance.now();
+                const rxBytes = UI.rfb.statsRxBytes;
+                const tcpRxBytes = UI.rfb.statsTcpRxBytes;
+                if (UI.bandwidthChart && UI.capacityChart && UI.lastRxSample) {
+                    const elapsed = (now - UI.lastRxSample.time) / 1000;
+                    const capacity = Number(bandwidth);
+                    const measured = (rxBytes - UI.lastRxSample.bytes) / elapsed;
+                    const measuredTcp = (tcpRxBytes - UI.lastRxSample.tcpBytes) / elapsed;
+                    const valid = (v) => Number.isFinite(v) && v >= 0;
+                    if (elapsed > 0 && valid(measured)) {
+                        const headroom = UI.rfb.statsTcpTransit && bandwidth != null && valid(capacity) && capacity > 0 && valid(measuredTcp)
+                            ? Math.max(0, Math.min(100, 100 * (1 - measuredTcp / capacity)))
+                            : null;
+                        UI.capacityChart.update(headroom);
+                        UI.bandwidthChart.labelSuffix = ` | Estimated Headroom: ${headroom === null ? 'N/A' : `${Number(headroom.toFixed(2))}%`}`;
+                        UI.bandwidthChart.update(measured);
+                    }
+                }
+                UI.lastRxSample = {time: now, bytes: rxBytes, tcpBytes: tcpRxBytes};
+            }
+
+            if (UI.enhancedMetrics)
+                UI.sendMessage('network_stats', {jitter, rtt, bandwidth});
+
+            Log.Debug(e.detail.text);
+        } catch (err) {
+            console.log('Invalid network stats received from server.')
+        }
+    },
+
+    systemStatsReceive(e) {
+        if (!UI.rfb)
+            return;
+
+        try {
+            if (UI.enhancedMetrics) {
+                const systemStats = JSON.parse(e.detail.text);
+                UI.sendMessage('system_stats', systemStats);
+            }
+        } catch (err) {
+            console.log('Invalid system stats received from server.')
+        }
+    },
+
+    popupMessage: function (msg, secs) {
+        if (!secs) {
             secs = 500;
         }
-    // Quick popup to give feedback that selection was copied
-    setTimeout(UI.showOverlay.bind(this, msg, secs), 200);
+        // Quick popup to give feedback that selection was copied
+        setTimeout(UI.showOverlay.bind(this, msg, secs), 200);
     },
 
     clipboardClear() {
@@ -1799,6 +1938,12 @@ const UI = {
         UI.rfb.videoQuality = parseInt(UI.getSetting('video_quality'));
         UI.rfb.enableHiDpi = UI.getSetting('enable_hidpi');
         UI.rfb.threading = UI.getSetting('enable_threading');
+        if (UI.getSetting('enable_latency_stats') || UI.enhancedMetrics) {
+            UI.rfb.enableInputLatencyMeasurement(true);
+        }
+
+        if (UI.enhancedMetrics)
+            UI.updateStatsPolling();
         // UI.rfb.hwEncoderProfile = parseInt(UI.getSetting(UI_SETTINGS.HW_PROFILE));
         UI.rfb.gop = parseInt(UI.getSetting(UI_SETTINGS.GOP));
         UI.rfb.videoStreamQuality = parseInt(UI.getSetting(UI_SETTINGS.VIDEO_STREAM_QUALITY));
@@ -1884,7 +2029,10 @@ const UI = {
         UI.rfb.addEventListener("securityfailure", UI.securityFailed);
         UI.rfb.addEventListener("capabilities", UI.updatePowerButton);
         UI.rfb.addEventListener("clipboard", UI.clipboardReceive);
-        UI.rfb.addEventListener("bottleneck_stats", UI.bottleneckStatsRecieve);
+        UI.rfb.addEventListener("bottleneck_stats", UI.bottleneckStatsReceive);
+        UI.rfb.addEventListener("network_stats", UI.networkStatsReceive);
+        UI.rfb.addEventListener("system_stats", UI.systemStatsReceive);
+        UI.rfb.addEventListener("inputlatency", UI.inputLatencyReceive);
         UI.rfb.addEventListener("bell", UI.bell);
         UI.rfb.addEventListener("desktopname", UI.updateDesktopName);
         UI.rfb.addEventListener("inputlock", UI.inputLockChanged);
@@ -1894,6 +2042,7 @@ const UI = {
         UI.rfb.addEventListener("sharedSessionUserJoin", UI.sharedSessionUserJoin);
         UI.rfb.addEventListener("sharedSessionUserLeft", UI.sharedSessionUserLeft);
         UI.rfb.addEventListener("imagemode", UI.switchToImageMode);
+        UI.rfb.addEventListener("textinputfocus", UI.onTextInputFocus);
         UI.rfb.addEventListener("videocodecschange", (e) => {
             Log.Info('Codec configurations received:', e.detail?.configurations);
             UI.initStreamModeSetting(e.detail?.codecs, e.detail?.configurations);
@@ -1914,6 +2063,8 @@ const UI = {
         UI.rfb.clipboardDown = UI.getSetting('clipboard_down');
         UI.rfb.clipboardSeamless = UI.getSetting('clipboard_seamless');
         UI.rfb.keyboard.enableIME = UI.getSetting('enable_ime');
+        UI.rfb.touchMode = UI.getSetting('touch_mode');
+        UI.rfb.autoKeyboard = UI.getSetting('auto_keyboard');
         UI.rfb.clipboardBinary = supportsBinaryClipboard() && UI.rfb.clipboardSeamless;
         UI.rfb.enableWebRTC = UI.getSetting('enable_webrtc');
         UI.rfb.mouseButtonMapper = UI.initMouseButtonMapper();
@@ -1964,27 +2115,45 @@ const UI = {
             document.getElementById('noVNC_status').style.visibility = "visible";
         }
 
-        //key events for KasmVNC control
-        document.addEventListener('keyup', function (event) {
-            if (event.ctrlKey && event.shiftKey) {
-                switch(event.keyCode) {
-                        case 49:
-                            UI.toggleNav();
-                            break;
-                        case 50:
-                            UI.toggleRelativePointer();
-                            break;
-                        case 51:
-                            UI.togglePointerLock();
-                            break;
-                    }
-            }
+        const chartOptions = { sampleSeconds: UI.STATS_INTERVAL_MS / 1000, gridSeconds: 60 };
+        UI.fpsChart = new BasicChart('noVNC_fps_chart_path', 'FPS', 60, 120, '', chartOptions);
+        UI.bandwidthChart = new BasicChart('noVNC_bandwidth_path', 'Bandwidth', 60, 0, 'bytes/s', chartOptions);
+        UI.capacityChart = new BasicChart('noVNC_bandwidth_capacity_path', '', 60, 100, '%', { ...chartOptions, style: BasicChart.Style.LINE, grid: false });
+        UI.bandwidthChart.labelSuffix = ' | Estimated Headroom: N/A';
+        UI.bandwidthChart.updateLabel();
+        UI.rttChart = new BasicChart('noVNC_rtt_path', 'RTT', 60, 0, 'ms', chartOptions);
+        UI.jitterChart = new BasicChart('noVNC_jitter_path', 'Jitter', 60, 0, 'ms', chartOptions);
 
-        }, true);
+        // The same function each time, so connecting again does not add a second listener.
+        document.addEventListener('keyup', UI.onShortcutKeyup, true);
+    },
+
+    //key events for KasmVNC control
+    onShortcutKeyup(event) {
+        if (event.ctrlKey && event.shiftKey) {
+            switch (event.keyCode) {
+                case 49:
+                    UI.toggleNav();
+                    break;
+                case 50:
+                    UI.toggleRelativePointer();
+                    break;
+                case 51:
+                    UI.togglePointerLock();
+                    break;
+            }
+        }
     },
 
     disconnect() {
         UI.rfb.disconnect();
+
+        UI.fpsChart = null;
+        UI.bandwidthChart = null;
+        UI.capacityChart = null;
+        UI.lastRxSample = null;
+        UI.rttChart = null;
+        UI.jitterChart = null;
 
         UI.connected = false;
 
@@ -2053,7 +2222,7 @@ const UI = {
         }
 
         UI.kasmIdleTimeoutSent = true;
-        parent.postMessage({ action: 'idle_session_timeout', value: 'Idle session timeout exceeded'}, '*' );
+        UI.sendMessage('idle_session_timeout', 'Idle session timeout exceeded');
 
         // in some cases the intra-frame message could be blocked, fall back to navigating to a disconnect page.
         setTimeout(function() {
@@ -2234,6 +2403,10 @@ const UI = {
 
     //receive message from parent window
     receiveMessage(event) {
+        if (event.source !== window.parent) {
+            return;
+        }
+
         if (event.data && event.data.action) {
             Log.Debug("Received message from parent window: " + event.data.action);
             switch (event.data.action) {
@@ -2257,9 +2430,12 @@ const UI = {
                     const streamMode = parseInt(UI.getSetting(UI_SETTINGS.STREAM_MODE));
                     const isJpegWebp = streamMode === encodings.pseudoEncodingStreamingModeJpegWebp;
                     const settingKey = isJpegWebp ? 'video_quality' : UI_SETTINGS.VIDEO_STREAM_QUALITY;
-                    const settingValue = isJpegWebp ? value : UI.rfb.videoCodecConfigurations[streamMode].presets[value];
+                    const presets = UI.rfb?.videoCodecConfigurations?.[streamMode]?.presets;
+                    const settingValue = isJpegWebp ? value : presets?.[value];
 
-                    UI.forceSetting(settingKey, settingValue, false);
+                    if (settingValue !== undefined) {
+                        UI.forceSetting(settingKey, settingValue, false);
+                    }
 
                     if (event.data.frameRate !== undefined) {
                         //apply preset mode values, but don't apply to connection
@@ -2302,17 +2478,27 @@ const UI = {
                         UI.hideKeyboardControls();
                     }
                     break;
-                case 'enable_ime_mode':
-                    if (!UI.getSetting('enable_ime')) {
-                        UI.forceSetting('enable_ime', true, false);
-                        UI.toggleIMEMode();
+                case 'enable_auto_keyboard':
+                    UI.forceSetting('auto_keyboard', true, false);
+                    UI.updateAutoKeyboard();
+
+                    break;
+                case 'disable_auto_keyboard':
+                    UI.forceSetting('auto_keyboard', false, false);
+                    UI.updateAutoKeyboard();
+
+                    if (UI.textInputCaret) {
+                        UI.clearTextInputPan();
+                        UI.hideVirtualKeyboard();
                     }
                     break;
+                case 'enable_ime_mode':
+                    UI.forceSetting('enable_ime', true, false);
+                    UI.toggleIMEMode();
+                    break;
                 case 'disable_ime_mode':
-                    if (UI.getSetting('enable_ime')) {
-                        UI.forceSetting('enable_ime', false, false);
-                        UI.toggleIMEMode();
-                    }
+                    UI.forceSetting('enable_ime', false, false);
+                    UI.toggleIMEMode();
                     break;
                 case 'open_displays_mode':
                     if (UI.rfb) {
@@ -2351,6 +2537,14 @@ const UI = {
                     UI.forceSetting('enable_perf_stats', event.data.value, false);
                     UI.showStats();
                     break;
+                case 'set_latency_stats':
+                    UI.forceSetting('enable_latency_stats', event.data.value, false);
+                    UI.toggleLatencyStats();
+                    break;
+                case 'set_enhanced_metrics':
+                    UI.enhancedMetrics = !!event.data.value;
+                    UI.updateEnhancedMetrics();
+                    break;
                 case 'set_idle_timeout':
                     //message value in seconds
                     const idle_timeout_min = Math.ceil(event.data.value / 60);
@@ -2366,7 +2560,7 @@ const UI = {
                     UI.enableHiDpi();
                     break;
                 case 'control_displays':
-                    parent.postMessage({ action: 'can_control_displays', value: true}, '*' );
+                    UI.sendMessage('can_control_displays', true);
                     break;
                 case 'enable_threading':
                     UI.forceSetting('enable_threading', event.data.value, false);
@@ -2422,7 +2616,7 @@ const UI = {
         }
 
         const detail = event.detail || {};
-        parent.postMessage({ action: 'disconnectrx', value: detail.reason}, '*' );
+        UI.sendMessage('disconnectrx', detail.reason);
         if (detail.serverNotice && detail.serverNotice.graceful) {
             setTimeout(() => window.location.replace('disconnected.html'), 3000);
         }
@@ -2430,7 +2624,7 @@ const UI = {
 
     toggleNav(){
         if (WebUtil.isInsideKasmVDI()) {
-            parent.postMessage({ action: 'togglenav', value: null}, '*' );
+            UI.sendMessage('togglenav', null);
         } else {
             UI.toggleControlbar();
             UI.keepControlbar();
@@ -2441,7 +2635,7 @@ const UI = {
     },
 
     clipboardRx(event) {
-        parent.postMessage({ action: 'clipboardrx', value: event.detail.text}, '*' ); //TODO fix star
+        UI.sendMessage('clipboardrx', event.detail.text);
     },
 
 /* ------^-------
@@ -2452,7 +2646,7 @@ const UI = {
 
     toggleFullscreen() {
         if (WebUtil.isInsideKasmVDI()) {
-             parent.postMessage({ action: 'fullscreen', value: 'Fullscreen clicked'}, '*' );
+             UI.sendMessage('fullscreen', 'Fullscreen clicked');
              return;
         }
         if (document.fullscreenElement || // alternative standard method
@@ -2523,6 +2717,9 @@ const UI = {
         UI.rfb.enableWebP = UI.getSetting('enable_webp');
         UI.rfb.enableHiDpi = UI.getSetting('enable_hidpi');
         UI.rfb.threading = UI.getSetting('enable_threading');
+        if (UI.getSetting('enable_latency_stats')) {
+            UI.rfb.enableInputLatencyMeasurement(true);
+        }
 
         if (UI.rfb.resizeSession) {
             UI.rfb.forcedResolutionX = null;
@@ -3251,6 +3448,17 @@ const UI = {
         }
     },
 
+    updateTouchMode() {
+        if (UI.rfb) {
+            UI.rfb.touchMode = UI.getSetting('touch_mode');
+        }
+    },
+
+    updateAutoKeyboard() {
+        if (UI.rfb)
+            UI.rfb.autoKeyboard = UI.getSetting('auto_keyboard');
+    },
+
     toggleWebRTC() {
         if (UI.rfb) {
             if (typeof RTCPeerConnection === 'undefined') {
@@ -3279,6 +3487,8 @@ const UI = {
     },
 
     showKeyboardControls() {
+        UI.loadKeyboardControlAssets()
+            .catch(err => Log.Error(`Couldn't load keyboard control assets: ${err}`));
         document.getElementById('noVNC_keyboard_control').classList.add("is-visible");
     },
 
@@ -3337,6 +3547,85 @@ const UI = {
         }
     },
 
+    onTextInputFocus(event) {
+        const autoKeyboardPopUp = UI.getSetting('auto_keyboard');
+
+        Log.Debug("Server text input focus: " + (event.detail.focused ? "gained" : "lost") +
+            (isTouchDevice ? "" : " (ignored: not a touch device)") +
+            (autoKeyboardPopUp ? "" : " (disabled)") +
+            (UI.textInputSuppressed ? " (suppressed)" : ""));
+
+        if (!isTouchDevice)
+            return;
+
+        clearTimeout(UI.textInputFocusHideTimeout);
+        UI.textInputFocusHideTimeout = null;
+
+        if (event.detail.focused) {
+            if (event.detail.tapped)
+                UI.textInputSuppressed = false;
+
+            if (UI.textInputSuppressed || !autoKeyboardPopUp)
+                return;
+
+            UI.textInputCaret = event.detail.caret;
+
+            if (!(isIOS() && UI.rfb.nativeTouchActive))
+                UI.showVirtualKeyboard();
+
+            UI.updateTextInputPan();
+
+            if (window.visualViewport && !UI.textInputViewportHandler) {
+                UI.textInputViewportHandler = () => UI.updateTextInputPan();
+                window.visualViewport.addEventListener('resize', UI.textInputViewportHandler);
+            }
+        } else {
+            UI.textInputSuppressed = false;
+
+            UI.textInputFocusHideTimeout = setTimeout(() => {
+                UI.textInputFocusHideTimeout = null;
+                UI.clearTextInputPan();
+                UI.hideVirtualKeyboard();
+            }, 400);
+        }
+    },
+
+    updateTextInputPan() {
+        if (!UI.rfb || !UI.textInputCaret)
+            return;
+
+        const caret = UI.textInputCaret;
+        const pos = UI.rfb.remoteToClientPos(caret.x, caret.y + caret.h);
+        if (!pos) return;
+
+        const visibleHeight = window.visualViewport ? window.visualViewport.height : document.documentElement.clientHeight;
+        const margin = 40;
+        const caretBottom = pos.y + UI.textInputPanY;
+        let pan = caretBottom + margin - visibleHeight;
+        if (pan < 0)
+            pan = 0;
+
+        UI.setTextInputPan(pan);
+    },
+
+    setTextInputPan(pan) {
+        UI.textInputPanY = pan;
+        const container = document.getElementById('noVNC_container');
+        container.style.transition = 'transform 0.2s ease-out';
+        container.style.transform = pan ? 'translateY(' + (-pan) + 'px)' : '';
+    },
+
+    clearTextInputPan() {
+        UI.textInputCaret = null;
+        if (UI.textInputPanY !== 0)
+            UI.setTextInputPan(0);
+
+        if (UI.textInputViewportHandler) {
+            window.visualViewport.removeEventListener('resize', UI.textInputViewportHandler);
+            UI.textInputViewportHandler = null;
+        }
+    },
+
     onfocusVirtualKeyboard(event) {
         document.getElementById('noVNC_keyboard_button')
             .classList.add("noVNC_selected");
@@ -3357,6 +3646,11 @@ const UI = {
         if (UI.rfb) {
             UI.rfb.focusOnClick = true;
         }
+
+        if (UI.textInputCaret !== null)
+            UI.textInputSuppressed = true;
+
+        UI.clearTextInputPan();
     },
 
     keepVirtualKeyboard(event) {

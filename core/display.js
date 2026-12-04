@@ -1612,12 +1612,13 @@ export default class Display {
         }
     }
 
-    _configureLocalDecoder(codec, width, height, streamMode) {
+    _configureLocalDecoder(codec, width, height, streamMode, codedWidth = 0, codedHeight = 0) {
         this._localDecoder.configure({
             codec,
             displayAspectWidth: width,
             displayAspectHeight: height,
             optimizeForLatency: true,
+            ...(codedWidth ? {codedWidth, codedHeight} : {}),
             // Chrome WebCodecs bug with NVENC h264
             hardwareAcceleration: streamMode === encodings.pseudoEncodingStreamingModeAVCNVENC
                 ? 'prefer-software' : 'no-preference',
@@ -1625,12 +1626,14 @@ export default class Display {
     }
 
     _handleEncodedFrame(e) {
-        const { codec, keyFrame, streamMode, data, x, y, width, height, frameId } = e.data;
+        const { codec, keyFrame, streamMode, data, x, y, width, height, frameId, codedWidth, codedHeight } = e.data;
 
-        // Reconfigure decoder on first use or when codec/dimensions/streaming mode change
+        // Reconfigure decoder on first use or when codec/dimensions/streaming mode/encoded size change. The encoded size
+        // comes only with keyframes and changes when the server's adaptive scaling picks a new size.
         if (!this._localDecoder || this._localDecoderCodec !== codec ||
             this._localDecoderW !== width || this._localDecoderH !== height ||
-            (keyFrame && this._localDecoderStreamMode !== streamMode)) {
+            (keyFrame && this._localDecoderStreamMode !== streamMode) ||
+            (keyFrame && codedWidth && (this._localDecoderCW !== codedWidth || this._localDecoderCH !== codedHeight))) {
             if (!keyFrame)
                 return;
 
@@ -1663,7 +1666,9 @@ export default class Display {
             this._localDecoderW = width;
             this._localDecoderH = height;
             this._localDecoderStreamMode = streamMode;
-            this._configureLocalDecoder(codec, width, height, streamMode);
+            this._localDecoderCW = codedWidth || 0;
+            this._localDecoderCH = codedHeight || 0;
+            this._configureLocalDecoder(codec, width, height, streamMode, this._localDecoderCW, this._localDecoderCH);
         }
 
         const ts = ++this._localDecoderTs;

@@ -1801,6 +1801,18 @@ const UI = {
                 // rate the slider asked for.
                 codecLine = codecLine.replace(/ @\d+fps/, " @" + obj[13] + "fps (set " + UI.rfb.frameRate + ")");
             }
+            if (sm !== encodings.pseudoEncodingStreamingModeJpegWebp) {
+                const pct = obj.length >= 15 ? Number(obj[14]) : 100;
+                const sizes = [];
+                for (const [id, sz] of UI.rfb.videoEncodedSizes) {
+                    const scr = UI.rfb._display?._screens?.[id];
+                    if (pct < 100 || (scr?.serverWidth && (sz.width < scr.serverWidth - 1 || sz.height < scr.serverHeight - 1)))
+                        sizes.push((UI.rfb.videoEncodedSizes.size > 1 ? "s" + id + " " : "") + sz.width + "x" + sz.height);
+                }
+                if (sizes.length || pct < 100)
+                    codecLine = codecLine.replace(UI.rfb._fbWidth + "x" + UI.rfb._fbHeight,
+                        UI.rfb._fbWidth + "x" + UI.rfb._fbHeight + " (encoded " + (sizes.join(", ") || "?") + ", " + pct + "%)");
+            }
             if (obj.length >= 8) {
                 const algoNames = ["off", "scream", "loss", "hybrid", "scream-ref", "nada"];
                 const modeNames = ["ConstQual", "Capped", "CBR"];

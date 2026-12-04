@@ -785,6 +785,7 @@ export default class RFB extends EventTargetMixin {
     }
 
     get statsFps() { return this._display.fps; }
+    get videoEncodedSizes() { return this._decoders[encodings.encodingKasmVideo]?.encodedSizes || new Map(); }
     get statsDroppedFps() { return this._display.droppedFps; }
     get statsRxBytes() {
         return this.statsTcpRxBytes + this._udpRxBytes;

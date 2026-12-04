@@ -240,7 +240,8 @@ export class Canvas2DRenderer {
 
     drawVideoFrame(videoFrame, x, y, width, height) {
         const renderStart = perfLogger.start('canvasRender');
-        this._targetCtx.drawImage(videoFrame, x, y, width, height, 0, 0, width, height);
+        this._targetCtx.imageSmoothingEnabled = true;
+        this._targetCtx.drawImage(videoFrame, x, y, width, height);
         perfLogger.end('canvasRender', renderStart);
         videoFrame.close();
     }

@@ -24,6 +24,10 @@ export default class KasmVideoDecoder {
         this._screenId = null;
         this._ctl = null;
         this._codecTypeId = 0;
+        this._hdrState = 0;
+        this._codedWidth = 0;
+        this._codedHeight = 0;
+        this._encodedSizes = new Map();
         this._rfb = rfb;
         this._display = display;
 
@@ -35,6 +39,10 @@ export default class KasmVideoDecoder {
     }
 
     // ===== Public Methods =====
+    get encodedSizes() {
+        return this._encodedSizes;
+    }
+
     enterRecovery() {
         if (!this._decoderRecovery) {
             this._decoderRecovery = true;
@@ -85,6 +93,7 @@ export default class KasmVideoDecoder {
             displayAspectWidth: screen.width,
             displayAspectHeight: screen.height,
             optimizeForLatency: true,
+            ...(screen.codedWidth ? {codedWidth: screen.codedWidth, codedHeight: screen.codedHeight} : {}),
             hardwareAcceleration: codecTypeId === encodings.pseudoEncodingStreamingModeAVCNVENC ? 'prefer-software' : 'no-preference',
         };
 
@@ -123,6 +132,11 @@ export default class KasmVideoDecoder {
             return;
         }
         const {screenId, frameId, x, y, width, height} = metadata;
+        const vr = frame.visibleRect;
+        this._encodedSizes.set(screenId, {
+            width: vr ? vr.width : frame.codedWidth,
+            height: vr ? vr.height : frame.codedHeight,
+        });
         Log.Debug('frameId: ', frameId, 'x: ', x, 'y: ', y, 'coded width: ', frame.codedWidth, 'coded height: ', frame.codedHeight);
         this._display.videoFrameRect(screenId, frame, frameId, x, y, width, height);
         this._timestampMap.delete(frame.timestamp);
@@ -136,7 +150,7 @@ export default class KasmVideoDecoder {
     }
 
     _processVideoFrameRect(screenId, codec, x, y, width, height, sock, display, depth, frameId) {
-        let [keyFrame, codecTypeId, dataArr] = this._readData(sock);
+        let [keyFrame, codecTypeId, dataArr, codedWidth, codedHeight] = this._readData(sock);
         Log.Debug('Screen: ', screenId, ' key_frame: ', keyFrame);
         if (dataArr === null) {
             return false;
@@ -171,6 +185,7 @@ export default class KasmVideoDecoder {
                     codec: VIDEO_CODEC_NAMES[codec],
                     keyFrame: !!keyFrame,
                     streamMode: codecTypeId,
+                    codedWidth, codedHeight,
                     data: buffer,
                     x: localX, y: localY, width, height, frameId
                 }, [buffer]);
@@ -219,10 +234,18 @@ export default class KasmVideoDecoder {
             this._decoders.set(screenId, screen);
         }
 
+        let reconfigure = false;
         if (width !== screen.width || height !== screen.height) {
             this._updateSize(screen, width, height);
-            this._configureDecoder(screen, codec, codecTypeId);
+            reconfigure = true;
         }
+        if (keyFrame && codedWidth && (codedWidth !== screen.codedWidth || codedHeight !== screen.codedHeight)) {
+            screen.codedWidth = codedWidth;
+            screen.codedHeight = codedHeight;
+            reconfigure = true;
+        }
+        if (reconfigure)
+            this._configureDecoder(screen, codec, codecTypeId);
 
         // Receiving last frames after the switch
         if (codec !== screen.codec || codecTypeId !== screen.codecTypeId || screen.codecTypeId !== this._rfb.streamMode) {
@@ -290,24 +313,45 @@ export default class KasmVideoDecoder {
 
     _readData(sock) {
         if (this._len === 0) {
-            if (sock.rQwait("KasmVideo", 5)) {
-                return [0, 0, null];
-            }
-            // Start frame read timing
-            this._readTime = perfLogger.start('frameRead');
+            if (this._hdrState === 0) {
+                if (sock.rQwait("KasmVideo", 2)) {
+                    return [0, 0, null, 0, 0];
+                }
+                // Start frame read timing
+                this._readTime = perfLogger.start('frameRead');
 
-            this._codecTypeId = encodings.pseudoEncodingStreamingModeJpegWebp - sock.rQshift8();
-            this._keyFrame = sock.rQshift8();
+                this._codecTypeId = encodings.pseudoEncodingStreamingModeJpegWebp - sock.rQshift8();
+                this._keyFrame = sock.rQshift8();
+                this._codedWidth = 0;
+                this._codedHeight = 0;
+                this._hdrState = 1;
+            }
+            if (this._hdrState === 1) {
+                if (this._keyFrame & 0x02) {
+                    if (sock.rQwait("KasmVideo encoded size", 4)) {
+                        return [0, 0, null, 0, 0];
+                    }
+                    this._codedWidth = (sock.rQshift8() << 8) | sock.rQshift8();
+                    this._codedHeight = (sock.rQshift8() << 8) | sock.rQshift8();
+                }
+                this._hdrState = 2;
+            }
+            if (sock.rQwait("KasmVideo length", 3)) {
+                return [0, 0, null, 0, 0];
+            }
             this._len = this._readCompact(sock);
+            this._hdrState = 0;
         }
 
         if (sock.rQwait("KasmVideo", this._len)) {
-            return [0, 0, null];
+            return [0, 0, null, 0, 0];
         }
 
         const data = sock.rQshiftBytes(this._len);
-        const keyFrame = this._keyFrame;
+        const keyFrame = this._keyFrame & 0x01;
         const codecTypeId = this._codecTypeId;
+        const codedWidth = this._codedWidth;
+        const codedHeight = this._codedHeight;
 
         this._len = 0;
         this._keyFrame = 0;
@@ -316,7 +360,7 @@ export default class KasmVideoDecoder {
         // End frame read timing
         perfLogger.end('frameRead', this._readTime);
         this._readTime = 0;
-        return [keyFrame, codecTypeId, data];
+        return [keyFrame, codecTypeId, data, codedWidth, codedHeight];
     }
 
     dispose() {

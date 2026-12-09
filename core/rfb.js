@@ -4783,6 +4783,11 @@ export default class RFB extends EventTargetMixin {
                     this._resizeSession = false;
                     this._clipViewport = false;
                     this._scaleViewport = false;
+                    // The fields are set directly, not through their
+                    // setters, so flag the change: otherwise the display
+                    // keeps the scale it was given for the requested size
+                    // and draws the unchanged framebuffer stretched.
+                    this._pendingApplyResolutionChange = true;
                     this.updateConnectionSettings();
                     break;
                 case 2:

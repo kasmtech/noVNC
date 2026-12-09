@@ -746,6 +746,11 @@ export default class Display {
     */
     clear() {
         this._clearAsyncQueue();
+        this._renderer?.hideVideoLayer?.();
+    }
+
+    hideVideoLayer() {
+        this._renderer?.hideVideoLayer?.();
     }
 
     /*
@@ -956,7 +961,10 @@ export default class Display {
         this._asyncRenderQPush(rect);
     }
 
-    dummyRect(x, y, width, height, frame_id) {
+    dummyRect(x, y, width, height, frame_id, onlyIfQueued = false) {
+        if (onlyIfQueued && (!frame_id || !this._asyncFrameQueue.some(f => f[0] === frame_id))) {
+            return;
+        }
         let rect = {
             'type': 'dummy',
             'img': null,
@@ -965,7 +973,7 @@ export default class Display {
             'width': width,
             'height': height,
             'frame_id': frame_id
-        }
+        };
         this._processRectScreens(rect);
         this._asyncRenderQPush(rect);
     }

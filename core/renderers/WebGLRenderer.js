@@ -28,7 +28,40 @@ export class WebGLRenderer {
         this._webglCanvas = webglCanvas;
         this._lastWidth = 0;
         this._lastHeight = 0;
-        this._isWebGL2 = gl instanceof WebGL2RenderingContext;
+        this._isWebGL2 = Boolean(gl && typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext);
+        this._contextLost = this._isGLContextLost(gl);
+
+        this._onContextLost = (e) => {
+            if (e && typeof e.preventDefault === 'function') {
+                e.preventDefault();
+            }
+            this._markContextLost();
+            Log.Warn("WebGL context lost; falling back to Canvas2D renderer");
+        };
+
+        this._onContextRestored = () => {
+            if (this._isGLContextLost(this.gl)) {
+                return;
+            }
+            this._disposeGLResources(this.gl);
+            this._lastWidth = 0;
+            this._lastHeight = 0;
+            try {
+                this._initPipeline(this.gl, this._webglCanvas);
+            } catch (e) {
+                Log.Error("Failed to restore WebGL context:", e);
+                this._disposeGLResources(this.gl);
+                this._markContextLost();
+                return;
+            }
+            this._contextLost = false;
+            Log.Info("WebGL context restored");
+        };
+
+        if (this._webglCanvas?.addEventListener) {
+            this._webglCanvas.addEventListener('webglcontextlost', this._onContextLost, false);
+            this._webglCanvas.addEventListener('webglcontextrestored', this._onContextRestored, false);
+        }
 
         // Dedicated watermark canvas above WebGL canvas (z-index: 2) so the
         // watermark is always visible regardless of video content on the 2D canvas
@@ -54,7 +87,19 @@ export class WebGLRenderer {
             this._overlayObserver.observe(canvas2D._target);
         }
 
-        this._logWebGLInfo(gl);
+        if (!this._contextLost) {
+            this._logWebGLInfo(gl);
+            this._initPipeline(gl, webglCanvas);
+        } else {
+            this._markContextLost();
+        }
+    }
+
+    _isGLContextLost(gl = this.gl) {
+        return !gl || (typeof gl.isContextLost === 'function' && gl.isContextLost());
+    }
+
+    _initPipeline(gl, webglCanvas) {
         this._initShaders(gl);
         this._initGeometry(gl);
         this._initTexture(gl);
@@ -269,32 +314,83 @@ export class WebGLRenderer {
         this._canvas2D.drawImage(img, x, y, w, h);
     }
 
+    _disposeGLResources(gl) {
+        if (!gl) {
+            return;
+        }
+        if (this._texture) {
+            gl.deleteTexture(this._texture);
+            this._texture = null;
+        }
+        if (this._vertexBuffer) {
+            gl.deleteBuffer(this._vertexBuffer);
+            this._vertexBuffer = null;
+        }
+        if (this.shaderProgram) {
+            gl.deleteProgram(this.shaderProgram);
+            this.shaderProgram = null;
+        }
+    }
+
+    hideVideoLayer() {
+        this._lastWidth = 0;
+        this._lastHeight = 0;
+        if (this._webglCanvas) {
+            this._webglCanvas.style.display = 'none';
+        }
+    }
+
+    _markContextLost() {
+        this._contextLost = true;
+        this.shaderProgram = null;
+        this._vertexBuffer = null;
+        this._texture = null;
+        this.hideVideoLayer();
+    }
+
     drawVideoFrame(frame, x, y, w, h) {
-        const renderStart = perfLogger.start('webglRender');
-
+        if (!this._canvas2D) {
+            frame?.close?.();
+            return;
+        }
         const gl = this.gl;
-        const fbWidth = this._canvas2D._target.width;
-        const fbHeight = this._canvas2D._target.height;
-
-        // Resize WebGL canvas only when dimensions change
-        if (this._lastWidth !== fbWidth || this._lastHeight !== fbHeight) {
-            this._resizeWebGLCanvas(fbWidth, fbHeight);
+        if (this._contextLost || this._isGLContextLost(gl)) {
+            if (!this._contextLost) {
+                this._markContextLost();
+            }
+            this._canvas2D.drawVideoFrame(frame, x, y, w, h);
+            return;
         }
 
-        // Upload frame to texture (GPU operation)
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+        const renderStart = perfLogger.start('webglRender');
+        try {
+            const fbWidth = this._canvas2D._target.width;
+            const fbHeight = this._canvas2D._target.height;
 
-        // Set viewport to video region (Y-flip for WebGL bottom-left origin)
-        const glY = fbHeight - y - h;
-        gl.viewport(x, glY, w, h);
+            // Resize WebGL canvas only when dimensions change
+            if (this._lastWidth !== fbWidth || this._lastHeight !== fbHeight) {
+                this._resizeWebGLCanvas(fbWidth, fbHeight);
+            }
 
-        // Render quad
-        gl.drawArrays(gl.TRIANGLE_FAN, 0, 4);
+            // Upload frame to texture (GPU operation)
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
 
-        // Close frame to release resources
-        frame.close();
+            // Set viewport to video region (Y-flip for WebGL bottom-left origin)
+            const glY = fbHeight - y - h;
+            gl.viewport(x, glY, w, h);
 
-        perfLogger.end('webglRender', renderStart);
+            // Render quad
+            gl.drawArrays(gl.TRIANGLE_FAN, 0, 4);
+
+            if (this._webglCanvas && this._webglCanvas.style.display === 'none' &&
+                !this._isGLContextLost(gl)) {
+                this._webglCanvas.style.display = '';
+            }
+        } finally {
+            // Close frame to release resources
+            frame?.close?.();
+            perfLogger.end('webglRender', renderStart);
+        }
     }
 
     _resizeWebGLCanvas(fbWidth, fbHeight) {
@@ -328,21 +424,13 @@ export class WebGLRenderer {
             this._overlayObserver = null;
         }
 
+        if (this._webglCanvas?.removeEventListener) {
+            this._webglCanvas.removeEventListener('webglcontextlost', this._onContextLost, false);
+            this._webglCanvas.removeEventListener('webglcontextrestored', this._onContextRestored, false);
+        }
+
         // Clean up WebGL resources
-        if (this._texture) {
-            gl.deleteTexture(this._texture);
-            this._texture = null;
-        }
-
-        if (this._vertexBuffer) {
-            gl.deleteBuffer(this._vertexBuffer);
-            this._vertexBuffer = null;
-        }
-
-        if (this.shaderProgram) {
-            gl.deleteProgram(this.shaderProgram);
-            this.shaderProgram = null;
-        }
+        this._disposeGLResources(gl);
 
         // Remove WebGL canvas from DOM
         if (this._webglCanvas?.parentNode) {

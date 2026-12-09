@@ -873,6 +873,14 @@ export default class RFB extends EventTargetMixin {
             if (this._display) {
                 this._display.preferSoftwareDecode = value === encodings.pseudoEncodingStreamingModeAVCNVENC;
             }
+            if (value === encodings.pseudoEncodingStreamingModeJpegWebp) {
+                const kasmDecoder = this._decoders?.[encodings.encodingKasmVideo];
+                if (typeof kasmDecoder?.reset === 'function') {
+                    kasmDecoder.reset();
+                } else {
+                    this._display?.hideVideoLayer?.();
+                }
+            }
             this._webrtc._applyWebRTCMediaState('streamMode');
         }
     }
@@ -1538,6 +1546,9 @@ export default class RFB extends EventTargetMixin {
                 throw e;
             }
         }
+        for (const decoder of Object.values(this._decoders)) {
+            decoder?.dispose?.();
+        }
         this._display.dispose();
         clearTimeout(this._resizeTimeout);
         clearTimeout(this._mouseMoveTimer);
@@ -1740,6 +1751,9 @@ export default class RFB extends EventTargetMixin {
     }
 
     _requestFullRefresh() {
+        if (!this._sock || this._rfbConnectionState !== 'connected') {
+            return;
+        }
         RFB.messages.fbUpdateRequest(this._sock, false, 0, 0, this._fbWidth, this._fbHeight);
     }
 

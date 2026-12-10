@@ -336,13 +336,24 @@ describe('KasmVideoDecoder Stall Watchdog and WebGL Context Recovery', function 
             });
         });
 
-        it('disposes decoders in RFB._disconnect and ignores _requestFullRefresh when disconnected', function () {
+        function withMockedRFB(fn) {
             const host = document.createElement('div');
             const keyboardInput = document.createElement('textarea');
             document.body.appendChild(host);
             let rfb;
             try {
                 rfb = new RFB(host, keyboardInput, 'ws://localhost:6080', { shared: true });
+                fn(rfb);
+            } finally {
+                rfb?._disconnect();
+                if (host.parentNode) {
+                    host.parentNode.removeChild(host);
+                }
+            }
+        }
+
+        it('disposes decoders in RFB._disconnect and ignores _requestFullRefresh when disconnected', function () {
+            withMockedRFB((rfb) => {
                 rfb._streamMode = encodings.pseudoEncodingStreamingModeAVCSW;
                 const kasmDecoder = rfb._decoders[encodings.encodingKasmVideo];
                 const display = rfb._display;
@@ -358,20 +369,11 @@ describe('KasmVideoDecoder Stall Watchdog and WebGL Context Recovery', function 
                 expect(kasmDecoder._watchdogTimer).to.equal(null);
                 expect(kasmDecoder._decoders.size).to.equal(0);
                 expect(kasmDecoder._timestampMap.size).to.equal(0);
-            } finally {
-                if (host.parentNode) {
-                    host.parentNode.removeChild(host);
-                }
-            }
+            });
         });
 
         it('hides video layer and resets KasmVideoDecoder when RFB.streamMode switches to JpegWebp on an idle session', function () {
-            const host = document.createElement('div');
-            const keyboardInput = document.createElement('textarea');
-            document.body.appendChild(host);
-            let rfb;
-            try {
-                rfb = new RFB(host, keyboardInput, 'ws://localhost:6080', { shared: true });
+            withMockedRFB((rfb) => {
                 rfb._streamMode = encodings.pseudoEncodingStreamingModeAVCSW;
                 rfb._display.hideVideoLayer = sinon.spy();
                 const kasmDecoder = rfb._decoders[encodings.encodingKasmVideo];
@@ -383,12 +385,7 @@ describe('KasmVideoDecoder Stall Watchdog and WebGL Context Recovery', function 
                 expect(kasmDecoder._decoders.size).to.equal(0);
                 expect(kasmDecoder._timestampMap.size).to.equal(0);
                 expect(kasmDecoder._watchdogTimer).to.equal(null);
-                rfb._disconnect();
-            } finally {
-                if (host.parentNode) {
-                    host.parentNode.removeChild(host);
-                }
-            }
+            });
         });
 
         it('recovers immediately when decodeQueueSize exceeds 16 and backs off software H.264 retries (1500 -> 3000 -> 6000 -> 12000 ms)', function () {
@@ -747,6 +744,191 @@ describe('KasmVideoDecoder Stall Watchdog and WebGL Context Recovery', function 
             })), display, 24, 11)).to.equal(true);
             expect(rfb._requestFullRefresh.callCount).to.equal(refreshesAfterReset + 1);
         });
+
+        it('tightens watchdog deadline when healthy frames reset backoff or a shorter-timeout screen enqueues', function () {
+            const rfb = createMockRfb(encodings.pseudoEncodingStreamingModeAVCSW);
+            const display = createMockDisplay();
+            decoder = new KasmVideoDecoder(rfb, display);
+
+            // Screen 0: keyframe + stall -> preferSoftware, then 3 software stalls -> 12000ms timeout
+            expect(decoder.decodeRect(0, 0, 800, 600, createMockSock(makeKasmVideoRectBytes({ keyFrame: 1 })), display, 24, 1)).to.equal(true);
+            clock.tick(1500);
+            for (let i = 0; i < 3; i++) {
+                expect(decoder.decodeRect(0, 0, 800, 600, createMockSock(makeKasmVideoRectBytes({ keyFrame: 1 })), display, 24, 2 + i)).to.equal(true);
+                clock.tick(1500 * (2 ** i));
+            }
+            const screen0 = decoder._decoders.get(0);
+            expect(screen0.softwareStallCount).to.equal(3);
+
+            // Feed 9 healthy frames
+            expect(decoder.decodeRect(0, 0, 800, 600, createMockSock(makeKasmVideoRectBytes({ keyFrame: 1 })), display, 24, 10)).to.equal(true);
+            decoderInstances[decoderInstances.length - 1].emitOutput(decoder._timestamp);
+            for (let i = 0; i < 8; i++) {
+                expect(decoder.decodeRect(0, 0, 800, 600, createMockSock(makeKasmVideoRectBytes({ keyFrame: 0 })), display, 24, 11 + i)).to.equal(true);
+                decoderInstances[decoderInstances.length - 1].emitOutput(decoder._timestamp);
+            }
+            expect(screen0.healthyFramesSinceStall).to.equal(9);
+
+            // Pipeline frame 10 and frame 11 before frame 10 outputs (arms 12000ms watchdog)
+            expect(decoder.decodeRect(0, 0, 800, 600, createMockSock(makeKasmVideoRectBytes({ keyFrame: 0 })), display, 24, 20)).to.equal(true);
+            const ts10 = decoder._timestamp;
+            expect(decoder.decodeRect(0, 0, 800, 600, createMockSock(makeKasmVideoRectBytes({ keyFrame: 0 })), display, 24, 21)).to.equal(true);
+
+            // Frame 10 outputs: resets softwareStallCount=0 while frame 11 is still queued -> must tighten deadline to 1500ms
+            decoderInstances[decoderInstances.length - 1].emitOutput(ts10);
+            expect(screen0.softwareStallCount).to.equal(0);
+
+            const instancesBefore = decoderInstances.length;
+            clock.tick(1500);
+            expect(decoderInstances.length).to.equal(instancesBefore + 1);
+
+            // Multi-screen: screen 0 at 3000ms timeout enqueues first, then screen 1 at 1500ms enqueues -> screen 1 recovers at 1500ms
+            expect(decoder.decodeRect(0, 0, 800, 600, createMockSock(makeKasmVideoRectBytes({ screenId: 0, keyFrame: 1 })), display, 24, 30)).to.equal(true);
+            expect(decoder._decoders.get(0).softwareStallCount).to.equal(1); // 3000ms timeout now
+            expect(decoder.decodeRect(800, 0, 800, 600, createMockSock(makeKasmVideoRectBytes({ screenId: 1, keyFrame: 1 })), display, 24, 31)).to.equal(true);
+            const instancesBeforeMulti = decoderInstances.length;
+            clock.tick(1500);
+            expect(decoderInstances.length).to.equal(instancesBeforeMulti + 1);
+            expect(decoder._decoders.get(1).preferSoftware).to.equal(true);
+            expect(decoder._decoders.get(0).preferSoftware).to.equal(true);
+            expect(decoder._decoders.get(0).softwareStallCount).to.equal(1);
+        });
+
+        it('preserves dummy placeholders for earlier rects in an in-progress multi-rect FBU during synchronous drain', function () {
+            withRealDisplay((realDisplay) => {
+                realDisplay.resize(1600, 600);
+                const rfb = createMockRfb(encodings.pseudoEncodingStreamingModeAVCSW);
+                decoder = new KasmVideoDecoder(rfb, realDisplay);
+
+                // Simulate multi-rect FBU (frameId=77, 2 video rects + 1 flip rect = 3 total) before flip(77, 3) is called:
+                // Rect 1 (screen 0) enters VideoDecoder; Rect 2 (screen 0) hits decodeQueueSize > 16 and triggers _recoverStalledScreen
+                expect(decoder.decodeRect(0, 0, 800, 600, createMockSock(makeKasmVideoRectBytes({ screenId: 0, keyFrame: 1 })), realDisplay, 24, 77)).to.equal(true);
+                decoderInstances[0].decodeQueueSize = 17;
+                expect(decoder.decodeRect(0, 0, 800, 600, createMockSock(makeKasmVideoRectBytes({ screenId: 0, keyFrame: 0 })), realDisplay, 24, 77)).to.equal(true);
+
+                // Both Rect 1 (drained from _timestampMap) and Rect 2 (dropped non-keyframe) must be queued for frameId 77
+                const slot = realDisplay._asyncFrameQueue.find(f => f[0] === 77);
+                expect(slot).to.exist;
+                expect(slot[2].length).to.equal(2);
+                realDisplay.flip(77, 3);
+                realDisplay.flush(false);
+                expect(realDisplay._droppedRects).to.equal(0);
+            });
+        });
+
+        it('closes and neutralizes queued video_frame rects on Display.hideVideoLayer() so flush does not re-show WebGL', function () {
+            withRealDisplay((realDisplay) => {
+                const fakeWebglCanvas = document.createElement('canvas');
+                const hideSpy = sinon.spy(() => { fakeWebglCanvas.style.display = 'none'; });
+                const drawSpy = sinon.spy((frame) => {
+                    fakeWebglCanvas.style.display = '';
+                    frame?.close?.();
+                });
+                realDisplay._renderer = {
+                    drawVideoFrame: drawSpy,
+                    hideVideoLayer: hideSpy,
+                    dispose: sinon.spy(),
+                    resize: sinon.spy(),
+                    clear: sinon.spy(),
+                };
+
+                const frame = { format: 'I420', close: sinon.spy() };
+                realDisplay.videoFrameRect(0, frame, 55, 0, 0, 800, 600);
+                realDisplay.flip(55, 1);
+
+                realDisplay.hideVideoLayer();
+                expect(hideSpy.callCount).to.equal(1);
+                expect(frame.close.callCount).to.equal(1);
+                expect(fakeWebglCanvas.style.display).to.equal('none');
+
+                realDisplay.flush(false);
+                expect(drawSpy.callCount).to.equal(0);
+                expect(fakeWebglCanvas.style.display).to.equal('none');
+            });
+        });
+
+        it('notifies secondary encodedFramePort on hideVideoLayer and handles hide_video_layer on secondary Display', function () {
+            withRealDisplay((realDisplay) => {
+                const port = { postMessage: sinon.spy() };
+                realDisplay._screens = [{}, { x: 800, y: 0, encodedFramePort: port }];
+                const rfb = createMockRfb(encodings.pseudoEncodingStreamingModeAVCSW);
+                decoder = new KasmVideoDecoder(rfb, realDisplay);
+
+                decoder.reset();
+                expect(port.postMessage.callCount).to.equal(1);
+                expect(port.postMessage.firstCall.args[0]).to.deep.equal({ type: 'hide_video_layer' });
+
+                // Secondary Display handling hide_video_layer
+                const hideSpy = sinon.spy();
+                realDisplay._renderer = {
+                    hideVideoLayer: hideSpy,
+                    dispose: sinon.spy(),
+                    resize: sinon.spy(),
+                    clear: sinon.spy(),
+                };
+                const fakeLocal = { state: 'configured', close: sinon.spy() };
+                realDisplay._localDecoder = fakeLocal;
+                realDisplay._localDecoderMeta.set(1, { x: 0, y: 0, width: 100, height: 100, frameId: 1 });
+
+                realDisplay._handleEncodedFrame({ data: { type: 'hide_video_layer' } });
+                expect(fakeLocal.close.callCount).to.equal(1);
+                expect(realDisplay._localDecoder).to.equal(null);
+                expect(realDisplay._localDecoderMeta.size).to.equal(0);
+                expect(realDisplay._localDecoderNeedKey).to.equal(true);
+                expect(hideSpy.callCount).to.equal(1);
+
+                // Already-closed _localDecoder must not throw
+                realDisplay._localDecoder = { state: 'closed', close: sinon.spy(() => { throw new Error('already closed'); }) };
+                realDisplay._handleEncodedFrame({ data: { type: 'hide_video_layer' } });
+                expect(realDisplay._localDecoder).to.equal(null);
+            });
+        });
+
+        it('reconfigures stalled screen directly on new codec/size keyframe and preserves _FBU in-progress placeholders', function () {
+            withRealDisplay((realDisplay) => {
+                const rfb = createMockRfb(encodings.pseudoEncodingStreamingModeAVCSW);
+                rfb._FBU = { rects: 2, ['frame_id']: 88 };
+                decoder = new KasmVideoDecoder(rfb, realDisplay);
+
+                // Enqueue rect 1 of in-progress FBU 88 (codec 1, 800x600)
+                expect(decoder.decodeRect(0, 0, 800, 600, createMockSock(makeKasmVideoRectBytes({ codecCtl: 0x01, keyFrame: 1 })), realDisplay, 24, 88)).to.equal(true);
+                // reset() while FBU 88 has not flipped yet must still enqueue placeholder via _FBU fallback
+                decoder.reset();
+                const slot88 = realDisplay._asyncFrameQueue.find(f => f[0] === 88);
+                expect(slot88).to.exist;
+                expect(slot88[2].length).to.equal(1);
+
+                // Stalled screen on preferSoftware receiving a resolution-only keyframe must preserve preferSoftware & softwareStallCount
+                rfb._FBU = { rects: 0, ['frame_id']: 0 };
+                expect(decoder.decodeRect(0, 0, 800, 600, createMockSock(makeKasmVideoRectBytes({ codecCtl: 0x01, keyFrame: 1 })), realDisplay, 24, 89)).to.equal(true);
+                realDisplay.flip(89, 2);
+                clock.tick(1500);
+                expect(decoder._decoders.get(0).preferSoftware).to.equal(true);
+                decoder._decoders.get(0).softwareStallCount = 2;
+                decoderInstances[decoderInstances.length - 1].state = 'closed';
+
+                expect(decoder.decodeRect(0, 0, 1024, 768, createMockSock(makeKasmVideoRectBytes({ codecCtl: 0x01, keyFrame: 1 })), realDisplay, 24, 90)).to.equal(true);
+                realDisplay.flip(90, 2);
+                const resizeDec = decoderInstances[decoderInstances.length - 1];
+                expect(resizeDec.configureCalls.length).to.equal(1);
+                expect(resizeDec.configureCalls[0].hardwareAcceleration).to.equal('prefer-software');
+                expect(decoder._decoders.get(0).preferSoftware).to.equal(true);
+                expect(decoder._decoders.get(0).softwareStallCount).to.equal(2);
+
+                // Stalled screen receiving a keyframe for a new codec must NOT configure the stale codec
+                resizeDec.state = 'closed';
+                const refreshesBefore = rfb._requestFullRefresh.callCount;
+                expect(decoder.decodeRect(0, 0, 1280, 720, createMockSock(makeKasmVideoRectBytes({ codecCtl: 0x02, keyFrame: 1 })), realDisplay, 24, 91)).to.equal(true);
+                realDisplay.flip(91, 2);
+                const newDec = decoderInstances[decoderInstances.length - 1];
+                expect(newDec.configureCalls.length).to.equal(1);
+                expect(newDec.configureCalls[0].displayAspectWidth).to.equal(1280);
+                expect(decoder._decoders.get(0).preferSoftware).to.equal(false);
+                expect(decoder._decoders.get(0).softwareStallCount).to.equal(0);
+                expect(rfb.events).to.not.include('imagemode');
+                expect(rfb._requestFullRefresh.callCount).to.equal(refreshesBefore);
+            });
+        });
     });
 
     describe('WebGLRenderer context lost and restored handling', function () {
@@ -962,6 +1144,10 @@ describe('KasmVideoDecoder Stall Watchdog and WebGL Context Recovery', function 
         });
 
         it('draws fallback video frames at exact (x, y) using real Canvas2DRenderer and hides WebGL layer on hideVideoLayer', function () {
+            if (renderer) {
+                renderer.dispose();
+                renderer = null;
+            }
             const realBackbuffer = document.createElement('canvas');
             const realCanvas2D = new Canvas2DRenderer(targetCanvas, realBackbuffer);
             const dedicatedWebglCanvas = document.createElement('canvas');
@@ -1017,6 +1203,42 @@ describe('KasmVideoDecoder Stall Watchdog and WebGL Context Recovery', function 
             const postDisposeFrame = { close: sinon.spy() };
             realCanvasRenderer.drawVideoFrame(postDisposeFrame, 0, 0, 40, 30);
             expect(postDisposeFrame.close.callCount).to.equal(1);
+        });
+
+        it('falls back to Canvas2D on constructor pipeline failure and mid-drawVideoFrame context loss without double-closing frame', function () {
+            const failGl = createMockGL();
+            failGl.getProgramParameter = () => false;
+            const failCanvas = document.createElement('canvas');
+            host.appendChild(failCanvas);
+            const failRenderer = new WebGLRenderer(mockCanvas2D, failGl, failCanvas);
+            try {
+                expect(failRenderer._contextLost).to.equal(true);
+                expect(failCanvas.style.display).to.equal('none');
+                const frame = { close: sinon.spy() };
+                failRenderer.drawVideoFrame(frame, 0, 0, 800, 600);
+                expect(mockCanvas2D.drawVideoFrame.callCount).to.equal(1);
+                expect(frame.close.callCount).to.equal(1);
+            } finally {
+                failRenderer.dispose();
+            }
+
+            // Mid-drawVideoFrame context loss (gl.isContextLost() flips true inside drawArrays)
+            const midGl = createMockGL();
+            midGl.drawArrays = () => { midGl.setLost(true); };
+            const midCanvas = document.createElement('canvas');
+            host.appendChild(midCanvas);
+            const midRenderer = new WebGLRenderer(mockCanvas2D, midGl, midCanvas);
+            try {
+                const frame = { close: sinon.spy() };
+                midRenderer.drawVideoFrame(frame, 0, 0, 800, 600);
+                expect(midRenderer._contextLost).to.equal(true);
+                expect(midCanvas.style.display).to.equal('none');
+                expect(mockCanvas2D.drawVideoFrame.callCount).to.equal(2);
+                // mockCanvas2D.drawVideoFrame closes the frame once (no double close)
+                expect(frame.close.callCount).to.equal(1);
+            } finally {
+                midRenderer.dispose();
+            }
         });
     });
 });

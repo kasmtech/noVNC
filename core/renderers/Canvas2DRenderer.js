@@ -305,7 +305,7 @@ export class Canvas2DRenderer {
             this._targetCtx.drawImage(videoFrame, x, y, width, height);
         } finally {
             perfLogger.end('canvasRender', renderStart);
-            videoFrame.close();
+            videoFrame?.close?.();
         }
     }
 

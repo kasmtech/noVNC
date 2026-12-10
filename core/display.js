@@ -17,6 +17,7 @@ import { encodings } from "./encodings.js";
 import {Canvas2DRenderer} from "./renderers/Canvas2DRenderer";
 import {WebGLRenderer} from "./renderers/WebGLRenderer";
 import { perfLogger } from './util/performance-logger.js';
+import { closeVideoDecoder } from './decoders/kasmvideo.js';
 
 export const MAX_FB_DIMENSION = 8192;
 
@@ -750,6 +751,15 @@ export default class Display {
     }
 
     hideVideoLayer() {
+        for (const frame of this._asyncFrameQueue) {
+            for (const rect of frame[2]) {
+                if (rect.type === 'video_frame') {
+                    rect.frame?.close?.();
+                    rect.frame = null;
+                    rect.type = 'dummy';
+                }
+            }
+        }
         this._renderer?.hideVideoLayer?.();
     }
 
@@ -961,8 +971,8 @@ export default class Display {
         this._asyncRenderQPush(rect);
     }
 
-    dummyRect(x, y, width, height, frame_id, onlyIfQueued = false) {
-        if (onlyIfQueued && (!frame_id || !this._asyncFrameQueue.some(f => f[0] === frame_id))) {
+    dummyRect(x, y, width, height, frameId, onlyIfQueued = false) {
+        if (onlyIfQueued && (!frameId || !this._asyncFrameQueue.some(f => f[0] === frameId))) {
             return;
         }
         let rect = {
@@ -972,7 +982,7 @@ export default class Display {
             'y': y,
             'width': width,
             'height': height,
-            'frame_id': frame_id
+            'frame_id': frameId
         };
         this._processRectScreens(rect);
         this._asyncRenderQPush(rect);
@@ -1739,6 +1749,14 @@ export default class Display {
             }
             return;
         }
+        if (e.data?.type === 'hide_video_layer') {
+            closeVideoDecoder(this._localDecoder, 'secondary local decoder');
+            this._localDecoder = null;
+            this._localDecoderMeta.clear();
+            this._localDecoderNeedKey = true;
+            this.hideVideoLayer();
+            return;
+        }
         const { codec, keyFrame, streamMode, data, x, y, width, height, frameId } = e.data;
 
         // Reconfigure decoder on first use or when codec/dimensions/streaming mode change
@@ -1749,7 +1767,7 @@ export default class Display {
                 return;
 
             if (this._localDecoder) {
-                this._localDecoder.close();
+                closeVideoDecoder(this._localDecoder, 'secondary local decoder');
                 this._localDecoderMeta.clear();
             }
             this._localDecoder = new VideoDecoder({

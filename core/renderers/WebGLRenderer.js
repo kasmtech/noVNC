@@ -40,7 +40,7 @@ export class WebGLRenderer {
         };
 
         this._onContextRestored = () => {
-            if (this._isGLContextLost(this.gl)) {
+            if (!this._canvas2D || this._isGLContextLost(this.gl)) {
                 return;
             }
             this._disposeGLResources(this.gl);
@@ -76,7 +76,7 @@ export class WebGLRenderer {
         this._watermarkCanvas.style.width = '0px';
         this._watermarkCanvas.style.height = '0px';
         this._watermarkCtx = this._watermarkCanvas.getContext('2d');
-        const host = webglCanvas.parentNode;
+        const host = webglCanvas?.parentNode;
         if (host) {
             // Both overlays are placed in canvas coordinates within the host,
             // so the host has to be positioned (see _placeOverlays)
@@ -84,12 +84,20 @@ export class WebGLRenderer {
             host.appendChild(this._watermarkCanvas);
             this._overlayObserver = new ResizeObserver(() => this._placeOverlays());
             this._overlayObserver.observe(host);
-            this._overlayObserver.observe(canvas2D._target);
+            if (canvas2D?._target) {
+                this._overlayObserver.observe(canvas2D._target);
+            }
         }
 
         if (!this._contextLost) {
-            this._logWebGLInfo(gl);
-            this._initPipeline(gl, webglCanvas);
+            try {
+                this._logWebGLInfo(gl);
+                this._initPipeline(gl, webglCanvas);
+            } catch (e) {
+                Log.Error("Failed to initialize WebGL pipeline:", e);
+                this._disposeGLResources(gl);
+                this._markContextLost();
+            }
         } else {
             this._markContextLost();
         }
@@ -121,24 +129,31 @@ export class WebGLRenderer {
     }
 
     _initShaders(gl) {
-        const vertexShader = this._compileShader(gl, gl.VERTEX_SHADER, WebGLRenderer.vertexShaderSource);
-        const fragmentShader = this._compileShader(gl, gl.FRAGMENT_SHADER, WebGLRenderer.fragmentShaderSource);
+        let vertexShader = null;
+        let fragmentShader = null;
+        try {
+            vertexShader = this._compileShader(gl, gl.VERTEX_SHADER, WebGLRenderer.vertexShaderSource);
+            fragmentShader = this._compileShader(gl, gl.FRAGMENT_SHADER, WebGLRenderer.fragmentShaderSource);
 
-        this.shaderProgram = gl.createProgram();
-        gl.attachShader(this.shaderProgram, vertexShader);
-        gl.attachShader(this.shaderProgram, fragmentShader);
-        gl.linkProgram(this.shaderProgram);
+            this.shaderProgram = gl.createProgram();
+            gl.attachShader(this.shaderProgram, vertexShader);
+            gl.attachShader(this.shaderProgram, fragmentShader);
+            gl.linkProgram(this.shaderProgram);
 
-        if (!gl.getProgramParameter(this.shaderProgram, gl.LINK_STATUS)) {
-            const errorLog = gl.getProgramInfoLog(this.shaderProgram);
-            throw new Error(`Shader program linking failed: ${errorLog}`);
+            if (!gl.getProgramParameter(this.shaderProgram, gl.LINK_STATUS)) {
+                const errorLog = gl.getProgramInfoLog(this.shaderProgram);
+                throw new Error(`Shader program linking failed: ${errorLog}`);
+            }
+
+            gl.useProgram(this.shaderProgram);
+        } finally {
+            if (vertexShader) {
+                gl.deleteShader(vertexShader);
+            }
+            if (fragmentShader) {
+                gl.deleteShader(fragmentShader);
+            }
         }
-
-        gl.useProgram(this.shaderProgram);
-
-        // Clean up shaders after linking
-        gl.deleteShader(vertexShader);
-        gl.deleteShader(fragmentShader);
     }
 
     _initGeometry(gl) {
@@ -285,7 +300,7 @@ export class WebGLRenderer {
     // canvas exactly, wherever it sits in the host (centered, panned, scrolled)
     _placeOverlays() {
         const target = this._canvas2D?._target;
-        if (!target || !target.parentNode) return;
+        if (!this._webglCanvas || !target || !target.parentNode) return;
         placeOverCanvas(this._webglCanvas, target, target.parentNode);
         placeOverCanvas(this._watermarkCanvas, target, target.parentNode);
     }
@@ -349,7 +364,7 @@ export class WebGLRenderer {
     }
 
     drawVideoFrame(frame, x, y, w, h) {
-        if (!this._canvas2D) {
+        if (!this._canvas2D?._target) {
             frame?.close?.();
             return;
         }
@@ -363,6 +378,7 @@ export class WebGLRenderer {
         }
 
         const renderStart = perfLogger.start('webglRender');
+        let delegated = false;
         try {
             const fbWidth = this._canvas2D._target.width;
             const fbHeight = this._canvas2D._target.height;
@@ -382,18 +398,29 @@ export class WebGLRenderer {
             // Render quad
             gl.drawArrays(gl.TRIANGLE_FAN, 0, 4);
 
-            if (this._webglCanvas && this._webglCanvas.style.display === 'none' &&
-                !this._isGLContextLost(gl)) {
+            if (this._contextLost || this._isGLContextLost(gl)) {
+                this._markContextLost();
+                this._canvas2D.drawVideoFrame(frame, x, y, w, h);
+                delegated = true;
+                return;
+            }
+
+            if (this._webglCanvas && this._webglCanvas.style.display === 'none') {
                 this._webglCanvas.style.display = '';
             }
         } finally {
-            // Close frame to release resources
-            frame?.close?.();
+            // Close frame to release resources unless Canvas2DRenderer already took ownership
+            if (!delegated) {
+                frame?.close?.();
+            }
             perfLogger.end('webglRender', renderStart);
         }
     }
 
     _resizeWebGLCanvas(fbWidth, fbHeight) {
+        if (!this._webglCanvas || !this.gl) {
+            return;
+        }
         this._webglCanvas.width = fbWidth;
         this._webglCanvas.height = fbHeight;
 

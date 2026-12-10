@@ -18,8 +18,8 @@ import {encodings} from "../encodings.js";
 /// avc1.42001E - baseline
 
 const STALL_TIMEOUT_MS = 1500;
+const MAX_STALL_TIMEOUT_MS = 12000;
 const MAX_DECODE_QUEUE_SIZE = 16;
-const MAX_SOFTWARE_STALLS = 2;
 const HEALTHY_FRAMES_TO_RESET_STALL = 10;
 const FULL_REFRESH_THROTTLE_MS = 250;
 
@@ -124,18 +124,25 @@ export default class KasmVideoDecoder {
         }
     }
 
+    _getScreenStallTimeout(screen) {
+        const stalls = screen?.softwareStallCount || 0;
+        return Math.min(MAX_STALL_TIMEOUT_MS, STALL_TIMEOUT_MS * (2 ** stalls));
+    }
+
     _scheduleWatchdog() {
         if (this._disposed || this._watchdogTimer !== null || this._timestampMap.size === 0) {
             return;
         }
         const now = performance.now();
-        let oldestEnqueuedAt = now;
+        let minDelay = Infinity;
         for (const meta of this._timestampMap.values()) {
-            if (meta.enqueuedAt < oldestEnqueuedAt) {
-                oldestEnqueuedAt = meta.enqueuedAt;
+            const timeoutMs = this._getScreenStallTimeout(this._decoders.get(meta.screenId));
+            const remaining = timeoutMs - (now - meta.enqueuedAt);
+            if (remaining < minDelay) {
+                minDelay = remaining;
             }
         }
-        const delay = Math.max(0, STALL_TIMEOUT_MS - (now - oldestEnqueuedAt));
+        const delay = Math.max(0, Number.isFinite(minDelay) ? minDelay : STALL_TIMEOUT_MS);
         this._watchdogTimer = setTimeout(() => {
             this._watchdogTimer = null;
             if (this._disposed) {
@@ -198,8 +205,9 @@ export default class KasmVideoDecoder {
         if (screen.decoder && screen.decoder.decodeQueueSize > MAX_DECODE_QUEUE_SIZE) {
             return true;
         }
+        const timeoutMs = this._getScreenStallTimeout(screen);
         for (const meta of this._timestampMap.values()) {
-            if (meta.screenId === screen.id && now - meta.enqueuedAt >= STALL_TIMEOUT_MS) {
+            if (meta.screenId === screen.id && now - meta.enqueuedAt >= timeoutMs) {
                 return true;
             }
         }
@@ -245,11 +253,6 @@ export default class KasmVideoDecoder {
 
         if (wasSoftware) {
             screen.softwareStallCount = (screen.softwareStallCount || 0) + 1;
-            if (screen.softwareStallCount >= MAX_SOFTWARE_STALLS) {
-                Log.Warn(`VideoDecoder for screen ${screen.id} stalled repeatedly in software mode; falling back to image mode`);
-                this._handleDecoderError(targetDisplay);
-                return;
-            }
         } else {
             screen.preferSoftware = true;
             screen.softwareStallCount = 0;
@@ -257,7 +260,7 @@ export default class KasmVideoDecoder {
 
         screen.healthyFramesSinceStall = 0;
 
-        Log.Warn(`VideoDecoder stall detected for screen ${screen.id}; resetting decoder and requesting keyframe`);
+        Log.Warn(`VideoDecoder stall detected for screen ${screen.id}; resetting decoder (prefer-software, next timeout ${this._getScreenStallTimeout(screen)} ms) and requesting keyframe`);
 
         this._closeDecoderSafe(screen.decoder);
         this._drainScreenTimestamps(screen.id, targetDisplay);

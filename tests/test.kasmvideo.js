@@ -220,7 +220,7 @@ describe('KasmVideoDecoder Stall Watchdog and WebGL Context Recovery', function 
             expect(decoder._decoders.get(0).needKeyFrame).to.equal(false);
         });
 
-        it('keeps NVENC prefer-software special case and escalates to imagemode after repeated stalls', function () {
+        it('keeps NVENC prefer-software special case and retries with exponential backoff on repeated stalls', function () {
             const rfb = createMockRfb(encodings.pseudoEncodingStreamingModeAVCNVENC);
             const display = createMockDisplay();
             decoder = new KasmVideoDecoder(rfb, display);
@@ -232,21 +232,25 @@ describe('KasmVideoDecoder Stall Watchdog and WebGL Context Recovery', function 
             expect(decoder.decodeRect(0, 0, 800, 600, sock1, display, 24, 1)).to.equal(true);
             expect(decoderInstances[0].configureCalls[0].hardwareAcceleration).to.equal('prefer-software');
 
-            // 1st stall in AVCNVENC (already software): resets decoder once
+            // 1st stall in AVCNVENC (already software): resets at 1500ms, next backoff = 3000ms
             clock.tick(1500);
             expect(decoderInstances).to.have.lengthOf(2);
             expect(decoderInstances[1].configureCalls[0].hardwareAcceleration).to.equal('prefer-software');
+            expect(decoder._decoders.get(0).softwareStallCount).to.equal(1);
             expect(rfb.events).to.deep.equal([]);
 
-            // 2nd stall in AVCNVENC: escalates to imagemode fallback
+            // 2nd stall waits 3000ms (does not fire at 1500ms) and stays in H.264 rather than imagemode
             const sock2 = createMockSock(makeKasmVideoRectBytes({
                 streamMode: encodings.pseudoEncodingStreamingModeAVCNVENC,
                 keyFrame: 1,
             }));
             expect(decoder.decodeRect(0, 0, 800, 600, sock2, display, 24, 2)).to.equal(true);
             clock.tick(1500);
-            expect(decoder._decoders.size).to.equal(0);
-            expect(rfb.events).to.deep.equal(['imagemode']);
+            expect(decoderInstances).to.have.lengthOf(2);
+            clock.tick(1500);
+            expect(decoderInstances).to.have.lengthOf(3);
+            expect(decoder._decoders.get(0).softwareStallCount).to.equal(2);
+            expect(rfb.events).to.deep.equal([]);
         });
 
         it('isolates stall recovery to the stalled screen without affecting healthy sibling screens', function () {
@@ -387,7 +391,7 @@ describe('KasmVideoDecoder Stall Watchdog and WebGL Context Recovery', function 
             }
         });
 
-        it('recovers immediately when decodeQueueSize exceeds 16 and falls back to imagemode on repeated software stalls', function () {
+        it('recovers immediately when decodeQueueSize exceeds 16 and backs off software H.264 retries (1500 -> 3000 -> 6000 -> 12000 ms)', function () {
             const rfb = createMockRfb(encodings.pseudoEncodingStreamingModeAVCSW);
             const display = createMockDisplay();
             decoder = new KasmVideoDecoder(rfb, display);
@@ -408,19 +412,41 @@ describe('KasmVideoDecoder Stall Watchdog and WebGL Context Recovery', function 
             expect(display.dummyRect.callCount).to.equal(17);
             expect(rfb._requestFullRefresh.callCount).to.equal(1);
 
-            // First stall in software mode resets software decoder once
+            // Software stall #1 fires at 1500ms, raising backoff to 3000ms
             expect(decoder.decodeRect(0, 0, 800, 600, createMockSock(makeKasmVideoRectBytes({ keyFrame: 1 })), display, 24, 18)).to.equal(true);
             clock.tick(1500);
             expect(decoderInstances).to.have.lengthOf(3);
-            expect(decoderInstances[2].configureCalls[0].hardwareAcceleration).to.equal('prefer-software');
+            expect(decoder._decoders.get(0).softwareStallCount).to.equal(1);
             expect(rfb.events).to.deep.equal([]);
 
-            // Repeated stall in software mode triggers imagemode fallback
+            // Software stall #2 backs off to 3000ms, raising backoff to 6000ms
             expect(decoder.decodeRect(0, 0, 800, 600, createMockSock(makeKasmVideoRectBytes({ keyFrame: 1 })), display, 24, 19)).to.equal(true);
-            clock.tick(1500);
-            expect(decoder._decoders.size).to.equal(0);
-            expect(decoder._timestampMap.size).to.equal(0);
-            expect(rfb.events).to.deep.equal(['imagemode']);
+            clock.tick(2999);
+            expect(decoderInstances).to.have.lengthOf(3);
+            clock.tick(1);
+            expect(decoderInstances).to.have.lengthOf(4);
+            expect(decoder._decoders.get(0).softwareStallCount).to.equal(2);
+            expect(rfb.events).to.deep.equal([]);
+
+            // Software stall #3 backs off to 6000ms, raising backoff to 12000ms (cap)
+            expect(decoder.decodeRect(0, 0, 800, 600, createMockSock(makeKasmVideoRectBytes({ keyFrame: 1 })), display, 24, 20)).to.equal(true);
+            clock.tick(5999);
+            expect(decoderInstances).to.have.lengthOf(4);
+            clock.tick(1);
+            expect(decoderInstances).to.have.lengthOf(5);
+            expect(decoder._decoders.get(0).softwareStallCount).to.equal(3);
+            expect(rfb.events).to.deep.equal([]);
+
+            // Software stall #4 & #5 stay capped at 12000ms and never trigger imagemode
+            expect(decoder.decodeRect(0, 0, 800, 600, createMockSock(makeKasmVideoRectBytes({ keyFrame: 1 })), display, 24, 21)).to.equal(true);
+            clock.tick(11999);
+            expect(decoderInstances).to.have.lengthOf(5);
+            clock.tick(1);
+            expect(decoderInstances).to.have.lengthOf(6);
+            expect(decoder.decodeRect(0, 0, 800, 600, createMockSock(makeKasmVideoRectBytes({ keyFrame: 1 })), display, 24, 22)).to.equal(true);
+            clock.tick(12000);
+            expect(decoderInstances).to.have.lengthOf(7);
+            expect(rfb.events).to.deep.equal([]);
         });
 
         it('resets softwareStallCount after healthy decoded frames and clears watchdog timer on dispose', function () {

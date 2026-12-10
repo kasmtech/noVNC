@@ -1026,10 +1026,39 @@ export default class Display {
     }
 
     drawVideoFrame(videoFrame, x, y, width, height) {
+        if (!videoFrame) {
+            return;
+        }
+        if (!this._renderer) {
+            try { videoFrame.close(); } catch (err) { /* ignore closed frame */ }
+            return;
+        }
         try {
-            this._renderer?.drawVideoFrame(videoFrame, x, y, width, height);
+            this._renderer.drawVideoFrame(videoFrame, x, y, width, height);
         } catch (error) {
             Log.Error('Invalid video frame received. ', error);
+            try { videoFrame.close(); } catch (err) { /* ignore closed frame */ }
+        }
+    }
+
+    _closeRectResources(rect) {
+        if (!rect) {
+            return;
+        }
+        if (rect.type === 'video_frame' && rect.frame) {
+            try {
+                rect.frame.close();
+            } catch (err) {
+                // Ignore already-closed frame
+            }
+            rect.frame = null;
+        } else if ((rect.type === 'vid' || rect.type === 'bitmap') && rect.img && typeof rect.img.close === 'function') {
+            try {
+                rect.img.close();
+            } catch (err) {
+                // Ignore already-closed or transferred image/frame
+            }
+            rect.img = null;
         }
     }
 
@@ -1186,7 +1215,7 @@ export default class Display {
                         this.drawImage(a.img, pos.x, pos.y, a.width, a.height);
                     } else {
                         if (this._syncFrameQueue.length > 5000) {
-                            this._syncFrameQueue.shift();
+                            this._closeRectResources(this._syncFrameQueue.shift());
                             this._droppedRects++;
                         } else {
                             break whileLoop;
@@ -1286,13 +1315,10 @@ export default class Display {
             if (rect.frame_id < oldestFrameID) {
                 //rect is older than any frame in the queue, drop it
                 this._droppedRects++;
-                switch (rect.type) {
-                    case 'video_frame':
-                        rect.frame?.close();
-                        break;
-                    case 'flip':
-                        this._lateFlipRect++;
-                        break;
+                if (rect.type === 'flip') {
+                    this._lateFlipRect++;
+                } else {
+                    this._closeRectResources(rect);
                 }
 
                 return;
@@ -1306,12 +1332,10 @@ export default class Display {
                 } else {
                     Log.Warn("Old frame dropped");
 
-                    // Close VideoFrames in the frame being dropped
+                    // Close VideoFrames/ImageBitmaps in the frame being dropped
                     const droppedFrame = this._asyncFrameQueue[0];
                     for (const droppedRect of droppedFrame[2]) {
-                        if (droppedRect.type === 'video_frame') {
-                            droppedRect.frame?.close();
-                        }
+                        this._closeRectResources(droppedRect);
                     }
 
                     this._asyncFrameQueue.shift();
@@ -1329,11 +1353,11 @@ export default class Display {
     Clear the async frame buffer
     */
     _clearAsyncQueue() {
-        // Close all VideoFrames in the queue before dropping
+        // Close all VideoFrames and ImageBitmaps in the queue before dropping
         for (const frame of this._asyncFrameQueue) {
-            for (const rect of frame[2])
-                if (rect.type === 'video_frame')
-                    rect.frame?.close();
+            for (const rect of frame[2]) {
+                this._closeRectResources(rect);
+            }
         }
 
         this._droppedFrames += this._asyncFrameQueue.length;
@@ -1448,6 +1472,7 @@ export default class Display {
                                 break;
                             case 'video_frame':
                                 this.drawVideoFrame(a.frame, screenLocation.x, screenLocation.y, a.width, a.height);
+                                a.frame = null;
                                 break;
                             default:
                                 continue;
@@ -1478,8 +1503,9 @@ export default class Display {
                                            'frame_id': a.frame_id,
                                            'screenLocations': a.screenLocations
                                         },
-                                        screenLocationIndex: sI
-                                    }, [a.img]);
+                                            screenLocationIndex: sI
+                                        }, [a.img]);
+                                    a.img = null;
                                 }
                                 break;
                             case 'bitmap':
@@ -1499,6 +1525,7 @@ export default class Display {
                                         },
                                         screenLocationIndex: sI
                                     }, [a.img]);
+                                    a.img = null;
                                 }
                                 break;
                             case 'blit':
@@ -1526,13 +1553,17 @@ export default class Display {
                                 secondaryScreenRects++;
                                 if (this._screens[screenLocation.screenIndex]?.encodedFramePort) {
                                     // Encoded bytes already forwarded by KasmVideoDecoder; release frame.
-                                    if (a.frame)
+                                    if (a.frame) {
                                         a.frame.close();
-                                } else if (a.frame.format !== null) {
+                                        a.frame = null;
+                                    }
+                                } else if (a.frame && a.frame.format !== null) {
                                     if (this._screens[screenLocation.screenIndex]?.channel) {
                                         Log.Debug(`[PRIMARY] Converting VideoFrame to ImageBitmap`);
                                         const bitmapStart = perfLogger.start('imageBitmapCreate');
-                                        createImageBitmap(a.frame).then((bitmap) => {
+                                        const frameToBitmap = a.frame;
+                                        a.frame = null;
+                                        createImageBitmap(frameToBitmap).then((bitmap) => {
                                             perfLogger.end('imageBitmapCreate', bitmapStart);
 
                                             const broadcastStart = perfLogger.start('broadcastChannelSend');
@@ -1556,9 +1587,12 @@ export default class Display {
                                         }).catch((error) => {
                                             perfLogger.end('imageBitmapCreate', bitmapStart);
                                             Log.Error(`[PRIMARY] Failed to create ImageBitmap from VideoFrame: ${error.message}`);
+                                        }).finally(() => {
+                                            try { frameToBitmap.close(); } catch (err) { /* ignore closed frame */ }
                                         });
                                     } else {
                                         a.frame.close();
+                                        a.frame = null;
                                     }
                                 } else {
                                     Log.Warn(`[PRIMARY] VideoFrame has null format, skipping`);
@@ -1606,6 +1640,9 @@ export default class Display {
                         }
                     }
                 }
+                // Release any remaining VideoFrame / ImageBitmap after rendering (including
+                // 'vid' / 'bitmap' rects drawn via drawImage or rects with empty screenLocations).
+                this._closeRectResources(a);
             }
 
             if (this._renderer?.enableCanvasBuffer) {

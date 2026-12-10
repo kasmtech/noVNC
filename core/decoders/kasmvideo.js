@@ -30,8 +30,10 @@ export default class KasmVideoDecoder {
         this._timestamp = 0;
         this._timestampMap = new Map();
         this._decoders = new Map();
-        this._decoderRecovery = false;
-        this._skippedFrames = 0;
+        // Screens whose decoder closed and is waiting for a key frame:
+        // screenId -> delta frames skipped so far. Kept per screen so that one
+        // screen's recovery does not drop the delta frames of healthy screens.
+        this._recovering = new Map();
     }
 
     // ===== Public Methods =====
@@ -136,8 +138,9 @@ export default class KasmVideoDecoder {
 
     _handleDecoderError() {
         Log.Error('Decoder error triggered - clearing all decoders and switching to image mode');
-        // We need to reset the decoders
+        // Image mode is per connection, so every screen's decoder goes.
         this._decoders.clear();
+        this._recovering.clear();
         this._rfb.dispatchEvent(new CustomEvent('imagemode'));
     }
 
@@ -148,15 +151,14 @@ export default class KasmVideoDecoder {
             return false;
         }
 
-        if (this._decoderRecovery && !keyFrame) {
-            ++this._skippedFrames;
-
-            if (this._skippedFrames <= this._rfb.gop)
+        const skippedFrames = this._recovering.get(screenId);
+        if (skippedFrames !== undefined && !keyFrame) {
+            if (skippedFrames < this._rfb.gop) {
+                this._recovering.set(screenId, skippedFrames + 1);
                 return true;
+            }
 
-            // Just switch to image mode
-            this._skippedFrames = 0;
-            this._decoderRecovery = false;
+            // No key frame for this screen within a GOP: switch to image mode
             this._handleDecoderError();
 
             return true;
@@ -191,8 +193,8 @@ export default class KasmVideoDecoder {
         let screen;
         if (this._decoders.has(screenId)) {
             screen = this._decoders.get(screenId);
-            if (screen.decoder.state === 'closed' && !this._decoderRecovery) {
-                this._decoderRecovery = true;
+            if (screen.decoder.state === 'closed' && !this._recovering.has(screenId)) {
+                this._recovering.set(screenId, 0);
                 this._decoders.delete(screenId);
                 this._rfb._requestFullRefresh();
 
@@ -260,9 +262,8 @@ export default class KasmVideoDecoder {
             this._decodingStartedTime = perfLogger.start('videoDecode');
             screen.decoder.decode(vidChunk);
 
-            if (this._decoderRecovery) {
-                this._skippedFrames = 0;
-                this._decoderRecovery = false;
+            if (this._recovering.has(screenId)) {
+                this._recovering.delete(screenId);
             }
         } catch (e) {
             Log.Error('DECODE FAILURE - Screen: ', screenId,

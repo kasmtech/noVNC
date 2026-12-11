@@ -26,9 +26,9 @@ const RESPONSE_ACK = 0x80;
 const RESPONSE_ERROR = 0x81;
 
 // Protocol version marker,
-// layout: [0x10][command (1)][reader_id (1)][request_tag (1)][U32 length (4)][payload]
+// layout: [0x10][command (1)][reader_id (1)][request_tag (U32)][U32 length (4)][payload]
 const PROTOCOL_VERSION_V1 = 0x10;
-const V1_HEADER_LENGTH = 8;
+const V1_HEADER_LENGTH = 11;
 
 // Must match DEFAULT_MAX_LANES in bridge.py (virtual-smartcard-bridge repo).
 const MAX_READER_LANES = 8;
@@ -58,17 +58,20 @@ const createRelayPacket = (command, readerId, requestTag, payload = new Uint8Arr
   packet[0] = PROTOCOL_VERSION_V1;
   packet[1] = command;
   packet[2] = readerId;
-  packet[3] = requestTag;
+  packet[3] = (requestTag >>> 24) & 0xff;
+  packet[4] = (requestTag >>> 16) & 0xff;
+  packet[5] = (requestTag >>> 8) & 0xff;
+  packet[6] = requestTag & 0xff;
   const len = payload.length;
-  packet[4] = (len >>> 24) & 0xff;
-  packet[5] = (len >>> 16) & 0xff;
-  packet[6] = (len >>> 8) & 0xff;
-  packet[7] = len & 0xff;
+  packet[7] = (len >>> 24) & 0xff;
+  packet[8] = (len >>> 16) & 0xff;
+  packet[9] = (len >>> 8) & 0xff;
+  packet[10] = len & 0xff;
   packet.set(payload, V1_HEADER_LENGTH);
   return packet;
 };
 
-// parseRelayPacket: the bridge sends requests. Returns { command, readerId, payload }.
+// parseRelayPacket: the bridge sends requests. Returns { command, readerId, requestTag, payload }.
 const parseRelayPacket = (data) => {
   if (!data || data.length < V1_HEADER_LENGTH) {
     throw new Error("relay_packet_too_short");
@@ -78,8 +81,8 @@ const parseRelayPacket = (data) => {
   }
   const command = data[1];
   const readerId = data[2];
-  const requestTag = data[3];
-  const payloadLength = ((data[4] << 24) | (data[5] << 16) | (data[6] << 8) | data[7]) >>> 0;
+  const requestTag = ((data[3] << 24) | (data[4] << 16) | (data[5] << 8) | data[6]) >>> 0;
+  const payloadLength = ((data[7] << 24) | (data[8] << 16) | (data[9] << 8) | data[10]) >>> 0;
   if (data.length < V1_HEADER_LENGTH + payloadLength) {
     throw new Error("relay_packet_incomplete");
   }

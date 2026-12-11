@@ -42,6 +42,7 @@ import KeyTable from "../core/input/keysym.js";
 import RFB from "../core/rfb.js";
 import { MouseButtonMapper, XVNC_BUTTONS } from "../core/mousebuttonmapper.js";
 import * as WebUtil from "./webutil.js";
+import * as WebAuth from "./webauth.js";
 import { uuidv4 } from '../core/util/strings.js';
 import BasicChart from '../core/chart.js';
 import {
@@ -85,6 +86,9 @@ const UI = {
     inhibitReconnect: true,
     reconnectCallback: null,
     reconnectPassword: null,
+    // Server authentication (see webauth.js): method 'basic' or 'jwt',
+    // whether the server has a login endpoint, and the current token.
+    webAuth: { method: 'basic', login: false, token: null },
     reconnectAttempts: 0,
     suppressDisconnectRx: false,
     kasmSessionLastActiveAt: null,
@@ -211,13 +215,20 @@ const UI = {
 
         document.documentElement.classList.remove("noVNC_loading");
 
+        UI.addLoginHandlers();
+
         let autoconnect = WebUtil.getConfigVar('autoconnect', true);
         if (autoconnect === 'true' || autoconnect == '1') {
             autoconnect = true;
-            UI.connect();
         } else {
             autoconnect = false;
         }
+        // Learn how the server authenticates before the first connection.
+        UI.initWebAuth().then(() => {
+            if (autoconnect) {
+                UI.connect();
+            }
+        });
 
         window.parent.postMessage({
             action: "noVNC_initialized",
@@ -1956,6 +1967,76 @@ const UI = {
  *  CONNECTION
  * ------v------*/
 
+    // Finds out whether the server wants a token (WebAuthMethod jwt) and
+    // picks up a token handed over in the URL fragment or kept in this tab.
+    async initWebAuth() {
+        const fromFragment = WebAuth.takeTokenFromFragment();
+        const info = await WebAuth.fetchAuthInfo();
+        UI.webAuth.method = info.method;
+        UI.webAuth.login = info.login;
+        if (info.method !== 'jwt') {
+            return;
+        }
+        const token = fromFragment || WebAuth.loadToken();
+        if (WebAuth.tokenUsable(token)) {
+            UI.webAuth.token = token;
+            WebAuth.storeToken(token);
+        } else {
+            WebAuth.clearToken();
+        }
+    },
+
+    addLoginHandlers() {
+        document.getElementById('noVNC_login_form')
+            .addEventListener('submit', UI.submitLogin);
+    },
+
+    showLogin(message) {
+        const dlg = document.getElementById('noVNC_login_dlg');
+        const error = document.getElementById('noVNC_login_error');
+        error.textContent = message || '';
+        document.getElementById('noVNC_login_password').value = '';
+        document.getElementById('noVNC_login_button').disabled = false;
+        dlg.classList.add('noVNC_open');
+        const user = document.getElementById('noVNC_login_username');
+        (user.value ? document.getElementById('noVNC_login_password') : user).focus();
+    },
+
+    hideLogin() {
+        document.getElementById('noVNC_login_dlg').classList.remove('noVNC_open');
+        document.getElementById('noVNC_login_password').value = '';
+    },
+
+    async submitLogin(event) {
+        event.preventDefault();
+        const username = document.getElementById('noVNC_login_username').value;
+        const passwordField = document.getElementById('noVNC_login_password');
+        const button = document.getElementById('noVNC_login_button');
+        const error = document.getElementById('noVNC_login_error');
+        if (!username || !passwordField.value) {
+            error.textContent = _("Enter your user name and password.");
+            return;
+        }
+        button.disabled = true;
+        error.textContent = '';
+        try {
+            const token = await WebAuth.login(username, passwordField.value);
+            UI.webAuth.token = token;
+            WebAuth.storeToken(token);
+            UI.hideLogin();
+            UI.connect();
+        } catch (e) {
+            Log.Warn("Login failed: " + e.message);
+            passwordField.value = '';
+            passwordField.focus();
+            error.textContent = e.status === 401 ?
+                _("Wrong user name or password.") :
+                _("Sign-in failed. Try again later.");
+        } finally {
+            button.disabled = false;
+        }
+    },
+
     connect(event, password) {
         Log.Debug("UI.connect");
 
@@ -1975,6 +2056,19 @@ const UI = {
 
         if (password === null) {
             password = undefined;
+        }
+
+        // WebAuthMethod jwt: connect only with a token that is still valid.
+        if (UI.webAuth.method === 'jwt' && !WebAuth.tokenUsable(UI.webAuth.token)) {
+            UI.webAuth.token = null;
+            WebAuth.clearToken();
+            UI.updateVisualState('disconnected');
+            if (UI.webAuth.login) {
+                UI.showLogin();
+            } else {
+                UI.showStatus(_("Your access has expired. Open the session again from where you started it."), 'error');
+            }
+            return;
         }
 
         UI.hideStatus();
@@ -1999,6 +2093,9 @@ const UI = {
         }
         url += '/' + path;
 
+        const wsProtocols = UI.webAuth.method === 'jwt' ?
+            WebAuth.protocolsFor(UI.webAuth.token) : undefined;
+
         UI.monitors = [];
         UI.sortedMonitors = [];
         UI.showControlInput('noVNC_displays_button')
@@ -2009,6 +2106,7 @@ const UI = {
                             shared: UI.getSetting('shared'),
                             repeaterID: UI.getSetting('repeaterID'),
                             credentials: { password: password },
+                            wsProtocols: wsProtocols,
                             videoRenderingMode: UI.getSetting('video_rendering_mode'),
                             lastActiveAt: UI.kasmSessionLastActiveAt,
                             preserveLastActiveAtOnConnect: UI.kasmSessionLastActiveAt !== null,

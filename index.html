@@ -684,6 +684,21 @@
           </div>
     </div>
 
+    <!-- Sign-in form, for servers that issue their own tokens (webauth.js) -->
+    <div id="noVNC_login_dlg" class="noVNC_center">
+        <form id="noVNC_login_form" autocomplete="on">
+            <div class="noVNC_login_title">Sign in</div>
+            <label for="noVNC_login_username">User name</label>
+            <input id="noVNC_login_username" name="username" type="text"
+                   autocomplete="username" autocapitalize="off" spellcheck="false">
+            <label for="noVNC_login_password">Password</label>
+            <input id="noVNC_login_password" name="password" type="password"
+                   autocomplete="current-password">
+            <div id="noVNC_login_error" role="alert" aria-live="polite"></div>
+            <input id="noVNC_login_button" type="submit" value="Sign in" class="noVNC_submit">
+        </form>
+    </div>
+
     <!-- Connect button -->
     <div class="noVNC_center">
         <div id="noVNC_connect_dlg">

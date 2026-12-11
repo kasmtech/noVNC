@@ -1,0 +1,150 @@
+/*
+ * KasmVNC: web authentication with JSON Web Tokens (WebAuthMethod jwt).
+ * Copyright (C) 2026 Kasm Technologies Corp
+ * Licensed under MPL 2.0 (see LICENSE.txt)
+ *
+ * With WebAuthMethod jwt the server needs a token for the websocket and its
+ * /api/ endpoints; this page's files need none. A token reaches the page in
+ * one of two ways:
+ *
+ *  - an issuer such as Kasm Workspaces opens the page with "#jwt=<token>" in
+ *    the URL fragment (the fragment is never sent to a server, so the token
+ *    stays out of access logs), or
+ *  - the user signs in on the page's login form, which posts to the server's
+ *    /api/auth/login and gets a token back (when the server issues tokens).
+ *
+ * Browsers cannot set an Authorization header on a WebSocket, so the token
+ * travels as a "kasmvnc.jwt.<token>" entry of Sec-WebSocket-Protocol.
+ * The token is kept in sessionStorage: per tab, gone when the tab closes.
+ */
+
+export const SUBPROTOCOL = 'kasmvnc.jwt.';
+const STORAGE_KEY = 'kasmvnc_jwt';
+const TOKEN_RE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+
+function decodeSegment(segment) {
+    let b64 = segment.replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4) b64 += '=';
+    const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+    return new TextDecoder().decode(bytes);
+}
+
+// The token's exp claim (seconds since the epoch), or null if it has none or
+// cannot be read. Only for deciding when to ask for a new token: the server
+// verifies the signature.
+export function tokenExpiry(token) {
+    if (typeof token !== 'string' || !TOKEN_RE.test(token)) {
+        return null;
+    }
+    try {
+        const payload = JSON.parse(decodeSegment(token.split('.')[1]));
+        return typeof payload.exp === 'number' ? payload.exp : null;
+    } catch (e) {
+        return null;
+    }
+}
+
+// True when the token looks well formed and has not expired (with a small
+// margin, so a connection does not start with a token about to lapse).
+export function tokenUsable(token, nowSeconds = Date.now() / 1000, marginSeconds = 5) {
+    const exp = tokenExpiry(token);
+    return exp !== null && exp > nowSeconds + marginSeconds;
+}
+
+// Takes "jwt=<token>" out of the URL fragment and removes it from the
+// address bar and history, so it is not bookmarked or shared by copying the
+// URL. Returns the token, or null.
+export function takeTokenFromFragment(loc = window.location, hist = window.history) {
+    const hash = loc.hash || '';
+    if (!hash.startsWith('#')) {
+        return null;
+    }
+    const parts = hash.substring(1).split('&');
+    let token = null;
+    const rest = parts.filter((part) => {
+        if (part.startsWith('jwt=')) {
+            token = decodeURIComponent(part.substring(4));
+            return false;
+        }
+        return part !== '';
+    });
+    if (token === null) {
+        return null;
+    }
+    const url = loc.pathname + loc.search + (rest.length ? '#' + rest.join('&') : '');
+    try {
+        hist.replaceState(hist.state, '', url);
+    } catch (e) {
+        // A sandboxed frame may refuse; the token is still used.
+    }
+    return TOKEN_RE.test(token) ? token : null;
+}
+
+export function loadToken(storage = window.sessionStorage) {
+    try {
+        return storage.getItem(STORAGE_KEY);
+    } catch (e) {
+        return null;
+    }
+}
+
+export function storeToken(token, storage = window.sessionStorage) {
+    try {
+        storage.setItem(STORAGE_KEY, token);
+    } catch (e) {
+        // Storage may be unavailable (private mode); the token stays in memory.
+    }
+}
+
+export function clearToken(storage = window.sessionStorage) {
+    try {
+        storage.removeItem(STORAGE_KEY);
+    } catch (e) {
+        // Nothing stored.
+    }
+}
+
+// WebSocket subprotocols for a connection: "binary" first, so the server
+// answers with it, then the token entry.
+export function protocolsFor(token) {
+    return token ? ['binary', SUBPROTOCOL + token] : ['binary'];
+}
+
+// Asks the server how it authenticates. Servers without /api/auth/info, or
+// that cannot be asked, are treated as Basic (the browser handles that).
+export async function fetchAuthInfo(fetchFn = window.fetch.bind(window)) {
+    try {
+        const response = await fetchFn('api/auth/info', {cache: 'no-store', credentials: 'same-origin'});
+        if (!response.ok) {
+            return {method: 'basic', login: false};
+        }
+        const info = await response.json();
+        return {method: info.method === 'jwt' ? 'jwt' : 'basic', login: info.login === true};
+    } catch (e) {
+        return {method: 'basic', login: false};
+    }
+}
+
+// Signs in on the server's login endpoint. Resolves to the token; rejects
+// with an Error whose status is the HTTP status (401 for wrong credentials).
+export async function login(username, password, fetchFn = window.fetch.bind(window)) {
+    const response = await fetchFn('api/auth/login', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({username, password}),
+        cache: 'no-store',
+        credentials: 'same-origin',
+    });
+    if (!response.ok) {
+        const err = new Error('login failed: HTTP ' + response.status);
+        err.status = response.status;
+        throw err;
+    }
+    const body = await response.json();
+    if (typeof body.token !== 'string' || !TOKEN_RE.test(body.token)) {
+        const err = new Error('login failed: no token in the response');
+        err.status = response.status;
+        throw err;
+    }
+    return body.token;
+}

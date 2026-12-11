@@ -50,7 +50,7 @@ import {
     FPS
 } from './constants.js';
 import {encodings} from "../core/encodings.js";
-import { normalizeFrameRate } from "../core/util/frame-rate.js";
+import { normalizeFrameRate, presetFrameRate } from "../core/util/frame-rate.js";
 import CodecDetector, {CODEC_VARIANT_NAMES, preferredCodecs} from "../core/codecs";
 import { perfLogger } from '../core/util/performance-logger.js';
 
@@ -676,7 +676,7 @@ const UI = {
         UI.addSettingChangeHandler('video_rendering_mode');
         UI.addSettingChangeHandler('video_rendering_mode', UI.updateVideoRenderingMode);
         UI.addSettingChangeHandler('video_quality');
-        UI.addSettingChangeHandler('video_quality', UI.updateQuality);
+        UI.addSettingChangeHandler('video_quality', () => UI.updateQuality(undefined, true));
         UI.addSettingChangeHandler('jpeg_video_quality');
         UI.addSettingChangeHandler('jpeg_video_quality', UI.updateQuality);
         UI.addSettingChangeHandler('webp_video_quality');
@@ -697,12 +697,12 @@ const UI = {
             const value = UI.getSettingElement('framerate_image_mode').value;
             UI.getSettingElement('framerate_streaming_mode').value = value;
             WebUtil.writeSetting('framerate_streaming_mode', value);
-            UI.updateQuality();
+            UI.updateQuality(parseInt(value, 10));
         });
         UI.addSettingChangeHandler('framerate_streaming_mode', () => {
             const value = UI.getSettingElement('framerate_streaming_mode').value;
             WebUtil.writeSetting('framerate_streaming_mode', value);
-            UI.updateQuality();
+            UI.updateQuality(parseInt(value, 10));
         });
         UI.addSettingChangeHandler('compression');
         UI.addSettingChangeHandler('compression', UI.updateCompression);
@@ -2441,9 +2441,10 @@ const UI = {
                         //apply preset mode values, but don't apply to connection
                         // apply quality preset quality level and override some settings (fps)
                         WebUtil.writeSetting('framerate', event.data.frameRate);
-                        UI.updateQuality(event.data.frameRate);
+                        UI.updateQuality(parseInt(event.data.frameRate, 10), true);
                     } else {
-                        UI.updateQuality();
+                        // The parent selected a preset: apply its default rate.
+                        UI.updateQuality(undefined, true);
                     }
                     break;
                 case 'enable_game_mode':
@@ -3317,10 +3318,14 @@ const UI = {
  *    QUALITY
  * ------v------*/
 
-    updateQuality(fps) {
+    // fps: a frame rate the user just chose. Anything else (nothing, or the
+    // event when used as a change handler) keeps the current frame rate.
+    // presetChanged: the preset was just selected, so apply its default rate.
+    updateQuality(fps, presetChanged = false) {
         let present_mode = parseInt(UI.getSetting('video_quality'));
         let enable_qoi = false;
         const imageMode = parseInt(UI.getSetting(UI_SETTINGS.STREAM_MODE)) === encodings.pseudoEncodingStreamingModeJpegWebp;
+        const currentFps = UI.getSetting(imageMode ? 'framerate_image_mode' : 'framerate_streaming_mode');
 
         const forceFramerate = (fps) => {
             UI.forceSetting('framerate_image_mode', fps);
@@ -3346,7 +3351,7 @@ const UI = {
                 break;
             case 5: //lossless
                 enable_qoi = true;
-                fps = (fps && Number.isFinite(fps)) ? fps : FPS.MAX;
+                fps = presetFrameRate(fps, currentFps, FPS.MAX, presetChanged);
                 UI.forceSetting('dynamic_quality_min', 9);
                 UI.forceSetting('dynamic_quality_max', 9);
                 forceFramerate(fps);
@@ -3361,7 +3366,7 @@ const UI = {
                 UI.forceSetting('video_out_time', 3);
                 break;
             case 4: //extreme
-                fps = (fps && Number.isFinite(fps)) ? fps : FPS.MAX;
+                fps = presetFrameRate(fps, currentFps, FPS.MAX, presetChanged);
                 UI.forceSetting('dynamic_quality_min', 8);
                 UI.forceSetting('dynamic_quality_max', 9);
                 forceFramerate(fps);
@@ -3376,7 +3381,7 @@ const UI = {
                 UI.forceSetting('video_out_time', 3);
                 break;
             case 3: // high
-                fps = (fps && Number.isFinite(fps)) ? fps : FPS.MAX;
+                fps = presetFrameRate(fps, currentFps, FPS.MAX, presetChanged);
                 UI.forceSetting('jpeg_video_quality', 8);
                 UI.forceSetting('webp_video_quality', 8);
                 UI.forceSetting('dynamic_quality_min', 7);
@@ -3391,7 +3396,7 @@ const UI = {
                 UI.forceSetting('video_out_time', 3);
                 break;
             case 1: // low, resolution capped at 720p keeping aspect ratio
-                fps = (fps && Number.isFinite(fps)) ? fps : FPS.MIN;
+                fps = presetFrameRate(fps, currentFps, FPS.MIN, presetChanged);
                 UI.forceSetting('jpeg_video_quality', 5);
                 UI.forceSetting('webp_video_quality', 4);
                 UI.forceSetting('dynamic_quality_min', 3);
@@ -3408,7 +3413,7 @@ const UI = {
             case 2: // medium
             case 0: // static resolution, but same settings as medium
             default:
-                fps = (fps && Number.isFinite(fps)) ? fps : FPS.MIN;
+                fps = presetFrameRate(fps, currentFps, FPS.MIN, presetChanged);
                 forceFramerate(fps);
                 UI.forceSetting('jpeg_video_quality', 7);
                 UI.forceSetting('webp_video_quality', 7);

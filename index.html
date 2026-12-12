@@ -694,6 +694,11 @@
             <label for="noVNC_login_password">Password</label>
             <input id="noVNC_login_password" name="password" type="password"
                    autocomplete="current-password">
+            <div id="noVNC_login_otp_group" hidden>
+                <label for="noVNC_login_otp">One-time code</label>
+                <input id="noVNC_login_otp" name="otp" type="text" inputmode="numeric"
+                       autocomplete="one-time-code" autocapitalize="off" spellcheck="false">
+            </div>
             <div id="noVNC_login_error" role="alert" aria-live="polite"></div>
             <input id="noVNC_login_button" type="submit" value="Sign in" class="noVNC_submit">
         </form>

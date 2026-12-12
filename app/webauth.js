@@ -126,18 +126,34 @@ export async function fetchAuthInfo(fetchFn = window.fetch.bind(window)) {
 }
 
 // Signs in on the server's login endpoint. Resolves to the token; rejects
-// with an Error whose status is the HTTP status (401 for wrong credentials).
-export async function login(username, password, fetchFn = window.fetch.bind(window)) {
+// with an Error whose status is the HTTP status (401 for wrong credentials)
+// and whose code is the server's error: 'invalid_credentials', or
+// 'otp_required' when the operating system's login stack wants a one-time
+// code (send it as otp with the same user name and password).
+export async function login(username, password, fetchFn = window.fetch.bind(window), otp = '') {
+    const request = {username, password};
+    if (otp) {
+        request.otp = otp;
+    }
     const response = await fetchFn('api/auth/login', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({username, password}),
+        body: JSON.stringify(request),
         cache: 'no-store',
         credentials: 'same-origin',
     });
     if (!response.ok) {
         const err = new Error('login failed: HTTP ' + response.status);
         err.status = response.status;
+        err.code = '';
+        try {
+            const body = await response.json();
+            if (body && typeof body.error === 'string') {
+                err.code = body.error;
+            }
+        } catch (e) {
+            // Not JSON: keep the status only.
+        }
         throw err;
     }
     const body = await response.json();

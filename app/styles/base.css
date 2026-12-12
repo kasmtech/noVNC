@@ -303,6 +303,11 @@ select:active {
 #noVNC_login_form label {
   font-size: 13px;
 }
+#noVNC_login_otp_group:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
 #noVNC_login_form input[type=text],
 #noVNC_login_form input[type=password] {
   padding: 6px 8px;

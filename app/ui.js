@@ -2005,33 +2005,63 @@ const UI = {
     hideLogin() {
         document.getElementById('noVNC_login_dlg').classList.remove('noVNC_open');
         document.getElementById('noVNC_login_password').value = '';
+        UI.showLoginOtp(false);
+    },
+
+    // The one-time code field appears only when the server asked for one.
+    showLoginOtp(show) {
+        const otp = document.getElementById('noVNC_login_otp');
+        document.getElementById('noVNC_login_otp_group').hidden = !show;
+        otp.value = '';
+        if (show) {
+            otp.focus();
+        }
     },
 
     async submitLogin(event) {
         event.preventDefault();
         const username = document.getElementById('noVNC_login_username').value;
         const passwordField = document.getElementById('noVNC_login_password');
+        const otpField = document.getElementById('noVNC_login_otp');
+        const otpAsked = !document.getElementById('noVNC_login_otp_group').hidden;
         const button = document.getElementById('noVNC_login_button');
         const error = document.getElementById('noVNC_login_error');
         if (!username || !passwordField.value) {
             error.textContent = _("Enter your user name and password.");
             return;
         }
+        if (otpAsked && !otpField.value) {
+            error.textContent = _("Enter the one-time code.");
+            otpField.focus();
+            return;
+        }
         button.disabled = true;
         error.textContent = '';
         try {
-            const token = await WebAuth.login(username, passwordField.value);
+            const token = await WebAuth.login(username, passwordField.value, undefined,
+                                              otpAsked ? otpField.value : '');
             UI.webAuth.token = token;
             WebAuth.storeToken(token);
             UI.hideLogin();
             UI.connect();
         } catch (e) {
             Log.Warn("Login failed: " + e.message);
+            if (e.code === 'otp_required' && !otpAsked) {
+                // Keep the password: the next submit sends it with the code.
+                UI.showLoginOtp(true);
+                error.textContent = _("Enter the one-time code from your authenticator.");
+                return;
+            }
+            UI.showLoginOtp(false);
             passwordField.value = '';
             passwordField.focus();
-            error.textContent = e.status === 401 ?
-                _("Wrong user name or password.") :
-                _("Sign-in failed. Try again later.");
+            if (e.status !== 401) {
+                error.textContent = _("Sign-in failed. Try again later.");
+            } else if (otpAsked) {
+                error.textContent = _("Wrong user name, password or code.");
+            } else {
+                error.textContent = _("Wrong user name or password.");
+            }
         } finally {
             button.disabled = false;
         }

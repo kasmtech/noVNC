@@ -89,6 +89,8 @@ const UI = {
     // Server authentication (see webauth.js): method 'basic' or 'jwt',
     // whether the server has a login endpoint, and the current token.
     webAuth: { method: 'basic', login: false, token: null },
+    // Set by Log out until the user signs in again (see UI.logout).
+    loggedOut: false,
     reconnectAttempts: 0,
     suppressDisconnectRx: false,
     kasmSessionLastActiveAt: null,
@@ -555,7 +557,7 @@ const UI = {
     },
 
     addConnectionControlHandlers() {
-        UI.addClickHandle('noVNC_disconnect_button', UI.disconnect);
+        UI.addClickHandle('noVNC_disconnect_button', UI.logout);
 
         var connect_btn_el = document.getElementById("noVNC_connect_button_2");
         if (typeof(connect_btn_el) != 'undefined' && connect_btn_el != null)
@@ -2042,6 +2044,7 @@ const UI = {
                                               otpAsked ? otpField.value : '');
             UI.webAuth.token = token;
             WebAuth.storeToken(token);
+            UI.loggedOut = false;
             UI.hideLogin();
             UI.connect();
         } catch (e) {
@@ -2086,6 +2089,13 @@ const UI = {
 
         if (password === null) {
             password = undefined;
+        }
+
+        // After a Basic logout the browser holds replacement credentials
+        // that cannot connect: reload, so it shows its login prompt.
+        if (UI.loggedOut && UI.webAuth.method !== 'jwt') {
+            window.location.reload();
+            return;
         }
 
         // WebAuthMethod jwt: connect only with a token that is still valid.
@@ -2296,6 +2306,37 @@ const UI = {
         UI.hideControlInput('noVNC_displays_button');
     },
 
+    // Log out: ends the web login, not just this connection. The token kept
+    // in this tab is dropped and refused by the server from now on (it also
+    // closes every connection opened with it); with Basic auth the server
+    // closes the user's connections and the browser's saved credentials are
+    // replaced (webauth.js). A page reload then asks for credentials again.
+    async logout() {
+        const token = UI.webAuth.token;
+        UI.loggedOut = true;
+        UI.webAuth.token = null;
+        // Disconnect first, so the server closing the connection is not
+        // taken for a dropped one and reconnected.
+        if (UI.rfb) {
+            UI.disconnect();
+        }
+        await WebAuth.logout(UI.webAuth.method, token);
+        UI.showLoggedOut();
+    },
+
+    // What the page shows after Log out, until the user signs in again.
+    showLoggedOut() {
+        const forever = 0x7fffffff;    // setTimeout's longest delay
+        if (UI.webAuth.method === 'jwt' && UI.webAuth.login) {
+            UI.showLogin(_("You have logged out."));
+        } else if (UI.webAuth.method === 'jwt') {
+            UI.showStatus(_("You have logged out. Open the session again from where you started it."),
+                          'normal', forever);
+        } else {
+            UI.showStatus(_("You have logged out."), 'normal', forever);
+        }
+    },
+
     reconnect() {
         UI.reconnectCallback = null;
 
@@ -2467,6 +2508,9 @@ const UI = {
             const delay = parseInt(UI.getSetting('reconnect_delay'));
             UI.reconnectCallback = setTimeout(UI.reconnect, delay);
             return;
+        } else if (UI.loggedOut) {
+            UI.updateVisualState('disconnected');
+            UI.showLoggedOut();
         } else if (!e.detail.clean) {
             UI.updateVisualState('disconnected');
             if (wasConnected) {

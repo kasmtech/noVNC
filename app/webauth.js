@@ -16,6 +16,9 @@
  * Browsers cannot set an Authorization header on a WebSocket, so the token
  * travels as a "kasmvnc.jwt.<token>" entry of Sec-WebSocket-Protocol.
  * The token is kept in sessionStorage: per tab, gone when the tab closes.
+ *
+ * logout() ends the login for either method; see it for how Basic
+ * credentials, which the browser keeps, are replaced.
  */
 
 export const SUBPROTOCOL = 'kasmvnc.jwt.';
@@ -163,4 +166,66 @@ export async function login(username, password, fetchFn = window.fetch.bind(wind
         throw err;
     }
     return body.token;
+}
+
+// User name of the credentials that replace the real ones on a Basic
+// logout. The empty password is what the server recognises: it is never a
+// login.
+export const LOGOUT_USER = 'logout';
+
+// Makes the browser forget the Basic credentials it sends with every
+// request. A script cannot clear the browser's credential cache, but a
+// request that succeeds with other credentials replaces them: the server
+// answers api/auth/logout with a challenge to the real credentials and with
+// 200 to LOGOUT_USER and an empty password, which the browser then keeps.
+// The next page load sends those, gets a challenge, and the browser shows
+// its login prompt. Resolves to true when the replacement was accepted.
+export function replaceBasicCredentials(xhrFactory = () => new XMLHttpRequest()) {
+    return new Promise((resolve) => {
+        try {
+            const xhr = xhrFactory();
+            xhr.open('GET', 'api/auth/logout', true, LOGOUT_USER, '');
+            xhr.onloadend = () => resolve(xhr.status === 200);
+            xhr.send();
+        } catch (e) {
+            resolve(false);
+        }
+    });
+}
+
+// Ends the web login: forgets the token kept in this tab, tells the server
+// (POST api/auth/logout), which refuses the token from then on (or, for
+// Basic, closes the user's connections), and for Basic replaces the
+// browser's credentials. Never rejects: even if the server cannot be
+// reached, nothing here signs back in. Resolves to true when the server
+// confirmed the logout.
+export async function logout(method, token, {
+    fetchFn = window.fetch.bind(window),
+    xhrFactory = () => new XMLHttpRequest(),
+    storage = window.sessionStorage,
+} = {}) {
+    clearToken(storage);
+    const headers = {'Content-Type': 'application/json'};
+    if (method === 'jwt' && token) {
+        headers.Authorization = 'Bearer ' + token;
+    }
+    let confirmed = false;
+    if (method !== 'jwt' || token) {
+        try {
+            const response = await fetchFn('api/auth/logout', {
+                method: 'POST',
+                headers,
+                body: '{}',
+                cache: 'no-store',
+                credentials: 'same-origin',
+            });
+            confirmed = response.ok;
+        } catch (e) {
+            // Unreachable: the token is gone from this tab all the same.
+        }
+    }
+    if (method === 'basic') {
+        await replaceBasicCredentials(xhrFactory);
+    }
+    return confirmed;
 }

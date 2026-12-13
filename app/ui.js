@@ -551,6 +551,7 @@ const UI = {
             UI.initSetting('video_quality', WebUtil.getConfigVar('video_quality', 2));
         }
 
+        UI._restoreSavedDisplaySettings();
         UI.setupSettingLabels();
         UI.updateQuality();
 
@@ -2416,6 +2417,13 @@ const UI = {
 
     disconnect() {
         const activePrimaryId = (UI.rfb && UI.rfb._display) ? UI.rfb._display.screenID : null;
+        if (UI.connected && UI.rfb && !UI._restoringMonitorLayout &&
+            !UI._presence.hasPendingTransitions()) {
+            const plan = UI.rfb.getScreenPlan();
+            if (!UI._isAwaitingSecondaryScreens(plan)) {
+                UI._saveDisplayProfileFromPlan(plan, UI.savedMonitorLayout);
+            }
+        }
         UI._stopPrimaryWindowTracking();
         UI._disarmFirstGestureSecondaryRestore();
         UI.rfb.disconnect();
@@ -3024,6 +3032,7 @@ const UI = {
         }
 
         UI.rfb.updateConnectionSettings();
+        UI._saveDisplaySettingsToProfile();
     },
 
 /* ------^-------
@@ -3745,11 +3754,17 @@ const UI = {
                             desktop: UI._sanitizeDesktopEntry(s.desktop),
                         }))
                     : [];
+                const settingsObj = (parsed.settings && typeof parsed.settings === 'object') ? parsed.settings : null;
+                const settings = settingsObj ? {
+                    enableHiDpi: (typeof settingsObj.enableHiDpi === 'boolean') ? settingsObj.enableHiDpi : null,
+                    resize: (settingsObj.resize === 'off' || settingsObj.resize === 'scale' || settingsObj.resize === 'remote') ? settingsObj.resize : null,
+                } : null;
                 return {
                     version: 1,
                     updatedAt: Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : 0,
                     primaryServerScreenId: normalizeServerScreenId(parsed.primaryServerScreenId),
                     knownServerScreenIds: sanitizeServerScreenIds(parsed.knownServerScreenIds),
+                    settings,
                     primary,
                     singleScreenPrimaryBounds,
                     secondaries,
@@ -3796,6 +3811,60 @@ const UI = {
                 window.localStorage.setItem(key, JSON.stringify(profile));
             }
         } catch (e) { /* ignore storage unavailable */ }
+    },
+
+    _readCurrentDisplaySettings() {
+        const resizeRaw = UI.getSetting('resize');
+        const resize = (resizeRaw === 'off' || resizeRaw === 'scale' || resizeRaw === 'remote') ? resizeRaw : 'off';
+        return {
+            enableHiDpi: normalizeBooleanSetting(UI.getSetting('enable_hidpi'), false),
+            resize,
+        };
+    },
+
+    _restoreSavedDisplaySettings() {
+        if (WebUtil.isInsideKasmVDI()) {
+            return;
+        }
+        const profile = UI._loadDisplayProfile();
+        const settings = profile && profile.settings;
+        if (!settings) {
+            return;
+        }
+        if (typeof settings.enableHiDpi === 'boolean') {
+            const val = UI.sanitizeSetting('enable_hidpi', settings.enableHiDpi);
+            WebUtil.setSetting('enable_hidpi', val);
+            UI.updateSetting('enable_hidpi');
+        }
+        if (settings.resize === 'off' || settings.resize === 'scale' || settings.resize === 'remote') {
+            const val = UI.sanitizeSetting('resize', settings.resize);
+            WebUtil.setSetting('resize', val);
+            UI.updateSetting('resize');
+        }
+    },
+
+    _saveDisplaySettingsToProfile() {
+        if (WebUtil.isInsideKasmVDI()) {
+            return;
+        }
+        const settings = UI._readCurrentDisplaySettings();
+        const prev = UI._loadDisplayProfile();
+        if (prev) {
+            prev.updatedAt = Date.now();
+            prev.settings = settings;
+            UI._writeDisplayProfile(prev);
+        } else {
+            UI._writeDisplayProfile({
+                version: 1,
+                updatedAt: Date.now(),
+                primaryServerScreenId: UI.savedServerScreens.primaryServerScreenId,
+                knownServerScreenIds: UI.savedServerScreens.knownServerScreenIds.slice(),
+                settings,
+                primary: null,
+                singleScreenPrimaryBounds: null,
+                secondaries: [],
+            });
+        }
     },
 
     _capturePrimaryWindowBounds() {
@@ -4145,6 +4214,9 @@ const UI = {
         const knownServerIds = UI.savedServerScreens.knownServerScreenIds.length > 0
             ? UI.savedServerScreens.knownServerScreenIds.slice()
             : (prev ? prev.knownServerScreenIds.slice() : []);
+        const currentSettings = WebUtil.isInsideKasmVDI()
+            ? (prev ? prev.settings : null)
+            : UI._readCurrentDisplaySettings();
 
         if (isExtended === false && screenPlan.screens.length <= 1) {
             UI._writeDisplayProfile({
@@ -4152,6 +4224,7 @@ const UI = {
                 updatedAt: Date.now(),
                 primaryServerScreenId: pServerId,
                 knownServerScreenIds: knownServerIds,
+                settings: currentSettings,
                 primary: prev ? prev.primary : { windowBounds: primaryBounds, desktop: primaryDesktop },
                 singleScreenPrimaryBounds: primaryBounds || (prev ? prev.singleScreenPrimaryBounds : null),
                 secondaries: prev ? prev.secondaries : [],
@@ -4173,6 +4246,7 @@ const UI = {
                 updatedAt: Date.now(),
                 primaryServerScreenId: pServerId,
                 knownServerScreenIds: knownServerIds,
+                settings: currentSettings,
                 primary: nextPrimary,
                 singleScreenPrimaryBounds: prev ? prev.singleScreenPrimaryBounds : null,
                 secondaries: (awaitingOrPending && prev) ? prev.secondaries : [],
@@ -4275,6 +4349,7 @@ const UI = {
                 updatedAt,
                 primaryServerScreenId: pServerId,
                 knownServerScreenIds: knownServerIds,
+                settings: currentSettings,
                 primary: nextPrimary,
                 singleScreenPrimaryBounds: prev ? prev.singleScreenPrimaryBounds : null,
                 secondaries: mergedSecondaries,
@@ -4295,6 +4370,7 @@ const UI = {
             updatedAt,
             primaryServerScreenId: pServerId,
             knownServerScreenIds: knownServerIds,
+            settings: currentSettings,
             primary: nextPrimary,
             singleScreenPrimaryBounds: prev ? prev.singleScreenPrimaryBounds : null,
             secondaries,
@@ -5318,6 +5394,8 @@ const UI = {
         if (UI.rfb) {
             UI.rfb.enableHiDpi = normalizeBooleanSetting(UI.getSetting('enable_hidpi'), false);
             UI.applyResizeMode();
+        } else {
+            UI._saveDisplaySettingsToProfile();
         }
     },
 

@@ -556,6 +556,14 @@ describe('Client Display Profile, Window State, and Relative Placement Persisten
     });
 
     it('should automatically restore primary window state, secondary monitors, resolutions, relative layout, and server screen IDs on cold autoconnect', function () {
+        const resizeEl = document.getElementById('noVNC_setting_resize');
+        if (resizeEl && resizeEl.options && resizeEl.options.length === 0) {
+            for (const v of ['off', 'scale', 'remote']) {
+                const opt = document.createElement('option');
+                opt.value = v;
+                resizeEl.appendChild(opt);
+            }
+        }
         setupConnectionSettings();
         const mmCanvas = document.getElementById('noVNC_multiMonitorWidget');
         mmCanvas.width = 700;
@@ -724,6 +732,14 @@ describe('Client Display Profile, Window State, and Relative Placement Persisten
     });
 
     it('should preserve saved layout when autoconnect popups are blocked and restore on first user gesture', function () {
+        const resizeEl = document.getElementById('noVNC_setting_resize');
+        if (resizeEl && resizeEl.options && resizeEl.options.length === 0) {
+            for (const v of ['off', 'scale', 'remote']) {
+                const opt = document.createElement('option');
+                opt.value = v;
+                resizeEl.appendChild(opt);
+            }
+        }
         setupConnectionSettings();
         const mmCanvas = document.getElementById('noVNC_multiMonitorWidget');
         mmCanvas.width = 700;
@@ -787,6 +803,14 @@ describe('Client Display Profile, Window State, and Relative Placement Persisten
     });
 
     it('should update localStorage display profile on live window move/resize and secondary_bounds_changed', function () {
+        const resizeEl = document.getElementById('noVNC_setting_resize');
+        if (resizeEl && resizeEl.options && resizeEl.options.length === 0) {
+            for (const v of ['off', 'scale', 'remote']) {
+                const opt = document.createElement('option');
+                opt.value = v;
+                resizeEl.appendChild(opt);
+            }
+        }
         setupConnectionSettings();
         const mmCanvas = document.getElementById('noVNC_multiMonitorWidget');
         mmCanvas.width = 700;
@@ -863,6 +887,14 @@ describe('Client Display Profile, Window State, and Relative Placement Persisten
     });
 
     it('should persist 1-display window bounds and keep docked multi-display profile intact when undocked', function () {
+        const resizeEl = document.getElementById('noVNC_setting_resize');
+        if (resizeEl && resizeEl.options && resizeEl.options.length === 0) {
+            for (const v of ['off', 'scale', 'remote']) {
+                const opt = document.createElement('option');
+                opt.value = v;
+                resizeEl.appendChild(opt);
+            }
+        }
         setupConnectionSettings();
         const laptopMon = { availLeft: 0, availTop: 0, availWidth: 1920, availHeight: 1080, width: 1920, height: 1080, label: 'Laptop' };
         const extMon = { availLeft: 1920, availTop: 0, availWidth: 2560, availHeight: 1440, width: 2560, height: 1440, label: 'External' };
@@ -946,6 +978,14 @@ describe('Client Display Profile, Window State, and Relative Placement Persisten
     });
 
     it('should auto-close secondary on primary unload while keeping profile, survive primary reload, and clear on secondary close', function () {
+        const resizeEl = document.getElementById('noVNC_setting_resize');
+        if (resizeEl && resizeEl.options && resizeEl.options.length === 0) {
+            for (const v of ['off', 'scale', 'remote']) {
+                const opt = document.createElement('option');
+                opt.value = v;
+                resizeEl.appendChild(opt);
+            }
+        }
         setupConnectionSettings();
         const mmCanvas = document.getElementById('noVNC_multiMonitorWidget');
         mmCanvas.width = 700;
@@ -1053,5 +1093,55 @@ describe('Client Display Profile, Window State, and Relative Placement Persisten
         expect(UI.rfb._display.screens.length).to.equal(1);
         expect(UI._loadDesiredSecondaries().count).to.equal(0);
         expect(UI._loadDisplayProfile().secondaries.length).to.equal(0);
+    });
+
+    it('should persist enable_hidpi and resize settings across PWA reloads even when URL defaults are present', function () {
+        const resizeEl = document.getElementById('noVNC_setting_resize');
+        if (resizeEl && resizeEl.options && resizeEl.options.length === 0) {
+            for (const v of ['off', 'scale', 'remote']) {
+                const opt = document.createElement('option');
+                opt.value = v;
+                resizeEl.appendChild(opt);
+            }
+        }
+        setupConnectionSettings();
+        setTestSearch('?path=vnc/websockify&resize=remote&enable_hidpi=true');
+        UI.initSettings();
+        expect(UI.getSetting('enable_hidpi')).to.equal(true);
+        expect(UI.getSetting('resize')).to.equal('remote');
+
+        UI.connect({ type: 'click' });
+        rfbs.push(UI.rfb);
+        clock.tick();
+        stubConnectedRfbSocket(UI.rfb);
+        UI.rfb._updateConnectionState('connected');
+        UI.connectFinished({});
+
+        // User toggles Native Resolution (enable_hidpi) off and Scaling Mode to 'scale'
+        const hiDpiEl = document.getElementById('noVNC_setting_enable_hidpi');
+        hiDpiEl.checked = false;
+        UI.saveSetting('enable_hidpi');
+        UI.enableHiDpi();
+
+        UI.forceSetting('resize', 'scale', false);
+        UI.applyResizeMode();
+
+        const profile = UI._loadDisplayProfile();
+        expect(profile).to.not.equal(null);
+        expect(profile.settings).to.deep.equal({
+            enableHiDpi: false,
+            resize: 'scale',
+        });
+
+        // Disconnect and simulate reloading the PWA with the same manifest start_url query params
+        UI.disconnect();
+        UI.disconnectFinished({ detail: { clean: true } });
+        setTestSearch('?path=vnc/websockify&resize=remote&enable_hidpi=true');
+        UI.initSettings();
+
+        expect(UI.getSetting('enable_hidpi')).to.equal(false);
+        expect(UI.getSetting('resize')).to.equal('scale');
+        expect(document.getElementById('noVNC_setting_enable_hidpi').checked).to.equal(false);
+        setTestSearch('');
     });
 });

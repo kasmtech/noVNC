@@ -35,6 +35,7 @@ import "core-js/stable";
 import "regenerator-runtime/runtime";
 import * as Log from '../core/util/logging.js';
 import {
+    applyWindowBoundsToWindow,
     captureClientWindowState,
     deriveConnectionID,
     normalizeAntiAliasing,
@@ -45,10 +46,12 @@ import {
     compactMonitorRects,
     computeMonitorBounds,
     normalizeServerScreenId,
+    readLocalStorageItem,
     reconstructSavedDesktopLayout,
     resolveRestoredWindowBounds,
     sanitizeSavedWindowBounds,
     sanitizeServerScreenIds,
+    windowBoundsSignature,
 } from '../core/util/multi-monitor.js';
 import { SecondaryPresenceTracker } from './secondary-presence.js';
 import _, { l10n } from './localization.js';
@@ -146,6 +149,7 @@ const UI = {
                     registeredWindows: UI.registeredWindows,
                     hasSavedLayout: winId => UI.savedMonitorLayout.has(winId),
                 }),
+                getTargetBounds: winId => UI.windowTargetBounds.get(winId) || null,
                 setTargetBounds: (winId, bounds, fromLiveUpdate = false) => {
                     const clean = sanitizeSavedWindowBounds(bounds) || bounds;
                     UI.windowTargetBounds.set(winId, clean);
@@ -183,6 +187,7 @@ const UI = {
     BLOCKED_DESIRED_KEY: 'kasmvnc_blocked_desired_secondaries',
     _pendingManualRestoreHint: false,
     _pendingAutoconnectTimer: null,
+    _autoconnectGeneration: 0,
     SAVED_DESIRED_SECONDARIES_KEY: 'kasmvnc_saved_desired_secondaries',
     STATS_INTERVAL_MS: 5000,
     fpsChart: null,
@@ -315,9 +320,13 @@ const UI = {
                 (desired.count > 0 || hasSavedSessionLayout));
             if (hasProbeWait || Boolean(profile && UI._screenDetailsInitPromise)) {
                 clearTimeout(UI._pendingAutoconnectTimer);
+                const autoconnectGen = ++UI._autoconnectGeneration;
                 const connectOnce = () => {
                     clearTimeout(UI._pendingAutoconnectTimer);
                     UI._pendingAutoconnectTimer = null;
+                    if (UI._autoconnectGeneration !== autoconnectGen) {
+                        return;
+                    }
                     if (typeof UI.rfb === 'undefined') {
                         UI.connect();
                     }
@@ -332,10 +341,12 @@ const UI = {
                         }
                     }, Math.max(delayMs, 120));
                     Promise.resolve(UI._screenDetailsInitPromise).then(() => {
-                        if (settled) {
+                        if (settled || UI._autoconnectGeneration !== autoconnectGen) {
                             return;
                         }
                         settled = true;
+                        clearTimeout(UI._pendingAutoconnectTimer);
+                        UI._pendingAutoconnectTimer = null;
                         if (delayMs > 0) {
                             UI._pendingAutoconnectTimer = setTimeout(connectOnce, delayMs);
                         } else {
@@ -2152,6 +2163,7 @@ const UI = {
 
         clearTimeout(UI._pendingAutoconnectTimer);
         UI._pendingAutoconnectTimer = null;
+        UI._autoconnectGeneration++;
         UI._presence.unloading = false;
         UI._pendingManualRestoreHint = false;
         UI._presence.clearReloadTimers();
@@ -3009,8 +3021,12 @@ const UI = {
 
     // Apply remote resizing or local scaling
     applyResizeMode() {
-        if (!UI.rfb) return;
-        const resize_setting = UI.getSetting('resize');
+        if (!UI.rfb) {
+            UI._saveDisplaySettingsToProfile();
+            return;
+        }
+        const defaultResize = WebUtil.isInsideKasmVDI() ? 'off' : 'remote';
+        const resize_setting = normalizeResizeMode(UI.getSetting('resize'), defaultResize);
         UI.rfb.clipViewport = resize_setting !== 'off';
         UI.rfb.scaleViewport = resize_setting === 'scale';
         UI.rfb.resizeSession = resize_setting === 'remote';
@@ -3181,14 +3197,7 @@ const UI = {
             const tb = UI.windowTargetBounds.get(winId);
             let rect = UI._getWindowRect(win, winScreen);
             if (tb) {
-                let rawZero = false;
-                try {
-                    const rl = (typeof win.screenLeft === 'number') ? win.screenLeft : win.screenX;
-                    const rt = (typeof win.screenTop === 'number') ? win.screenTop : win.screenY;
-                    const wsLeft = winScreen ? (winScreen.left ?? winScreen.availLeft ?? 0) : 0;
-                    const wsTop = winScreen ? (winScreen.top ?? winScreen.availTop ?? 0) : 0;
-                    rawZero = (rl === 0 && rt === 0 && wsLeft === 0 && wsTop === 0 && (tb.left !== 0 || tb.top !== 0));
-                } catch (e) { /* ignore cross-origin window */ }
+                const rawZero = UI._isTransientZeroOrigin(win, winScreen, tb);
                 if (!rect || rawZero) {
                     rect = {
                         left: tb.left,
@@ -3736,7 +3745,7 @@ const UI = {
             const raw = window.localStorage.getItem(UI._getDisplayProfileKey());
             if (raw) {
                 const parsed = JSON.parse(raw);
-                if (!parsed || typeof parsed !== 'object') {
+                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
                     return null;
                 }
                 const primaryObj = (parsed.primary && typeof parsed.primary === 'object') ? parsed.primary : null;
@@ -3782,6 +3791,7 @@ const UI = {
                 updatedAt: 0,
                 primaryServerScreenId: UI.savedServerScreens.primaryServerScreenId,
                 knownServerScreenIds: UI.savedServerScreens.knownServerScreenIds.slice(),
+                settings: null,
                 primary: pPos ? { windowBounds: null, desktop: UI._sanitizeDesktopEntry(pPos) } : null,
                 singleScreenPrimaryBounds: null,
                 secondaries: desired.windows.map((w) => {
@@ -3814,11 +3824,10 @@ const UI = {
     },
 
     _readCurrentDisplaySettings() {
-        const resizeRaw = UI.getSetting('resize');
-        const resize = (resizeRaw === 'off' || resizeRaw === 'scale' || resizeRaw === 'remote') ? resizeRaw : 'off';
+        const defaultResize = WebUtil.isInsideKasmVDI() ? 'off' : 'remote';
         return {
             enableHiDpi: normalizeBooleanSetting(UI.getSetting('enable_hidpi'), false),
-            resize,
+            resize: normalizeResizeMode(UI.getSetting('resize'), defaultResize),
         };
     },
 
@@ -3868,8 +3877,7 @@ const UI = {
     },
 
     _capturePrimaryWindowBounds() {
-        if (typeof window === 'undefined' || !window.localStorage ||
-            window.localStorage.getItem('autoPlacement') !== null) {
+        if (typeof window === 'undefined' || readLocalStorageItem('autoPlacement') !== null) {
             return null;
         }
         const fallback = (UI.screenDetails && UI.screenDetails.currentScreen) || window.screen || null;
@@ -3877,8 +3885,7 @@ const UI = {
     },
 
     _restorePrimaryWindowState(isExtended) {
-        if (typeof window === 'undefined' || !window.localStorage ||
-            window.localStorage.getItem('autoPlacement') !== null ||
+        if (typeof window === 'undefined' || readLocalStorageItem('autoPlacement') !== null ||
             WebUtil.isInsideKasmVDI()) {
             return false;
         }
@@ -3904,31 +3911,11 @@ const UI = {
             return false;
         }
         const cur = UI._getWindowRect(window, fallback);
-        let didRestore = false;
-        try {
-            const needsMove = !cur || Math.abs(cur.left - target.left) > 4 || Math.abs(cur.top - target.top) > 4;
-            const needsResize = !cur || Math.abs(cur.width - target.width) > 4 || Math.abs(cur.height - target.height) > 4;
-            if (needsMove && typeof window.moveTo === 'function') {
-                window.moveTo(target.left, target.top);
-                didRestore = true;
-            }
-            if ((needsMove || needsResize) && typeof window.resizeTo === 'function') {
-                window.resizeTo(target.width, target.height);
-                didRestore = true;
-            }
-            if (!target.isMaximized && target.innerWidth > 0 && target.innerHeight > 0 &&
-                typeof window.resizeTo === 'function' &&
-                window.innerWidth > 0 && window.outerWidth >= window.innerWidth) {
-                const chromeW = window.outerWidth - window.innerWidth;
-                const chromeH = window.outerHeight - window.innerHeight;
-                if (Math.abs(window.innerWidth - target.innerWidth) > 2 ||
-                    Math.abs(window.innerHeight - target.innerHeight) > 2) {
-                    window.resizeTo(target.innerWidth + chromeW, target.innerHeight + chromeH);
-                    didRestore = true;
-                }
-            }
-        } catch (e) { /* ignore browser window move/resize restrictions */ }
-        return didRestore;
+        const applied = applyWindowBoundsToWindow(window, target, {
+            currentRect: cur,
+            skipInnerIfMaximized: true,
+        });
+        return applied.didMove || applied.didResize;
     },
 
     _scheduleSaveDisplayProfile() {
@@ -3946,19 +3933,12 @@ const UI = {
         }, 150);
     },
 
-    _primaryBoundsSignature(bounds) {
-        if (!bounds) {
-            return '';
-        }
-        return `${bounds.left},${bounds.top},${bounds.width},${bounds.height},${bounds.innerWidth},${bounds.innerHeight}`;
-    },
-
     _startPrimaryWindowTracking() {
         UI._stopPrimaryWindowTracking();
         if (typeof window === 'undefined') {
             return;
         }
-        UI._lastPrimaryBoundsSig = UI._primaryBoundsSignature(UI._capturePrimaryWindowBounds());
+        UI._lastPrimaryBoundsSig = windowBoundsSignature(UI._capturePrimaryWindowBounds());
         UI._onPrimaryResizeHandler = () => {
             clearTimeout(UI._primaryResizeSaveTimer);
             UI._primaryResizeSaveTimer = setTimeout(() => {
@@ -3968,7 +3948,7 @@ const UI = {
                     return;
                 }
                 const bounds = UI._capturePrimaryWindowBounds();
-                UI._lastPrimaryBoundsSig = UI._primaryBoundsSignature(bounds);
+                UI._lastPrimaryBoundsSig = windowBoundsSignature(bounds);
                 const plan = UI.rfb.getScreenPlan();
                 if (plan && !UI._isAwaitingSecondaryScreens(plan)) {
                     UI._saveDisplayProfileFromPlan(plan, UI.savedMonitorLayout);
@@ -3986,7 +3966,7 @@ const UI = {
                 return;
             }
             const bounds = UI._capturePrimaryWindowBounds();
-            const sig = UI._primaryBoundsSignature(bounds);
+            const sig = windowBoundsSignature(bounds);
             if (sig && sig !== UI._lastPrimaryBoundsSig) {
                 UI._lastPrimaryBoundsSig = sig;
                 const plan = UI.rfb.getScreenPlan();
@@ -4137,10 +4117,39 @@ const UI = {
         } catch (e) { /* ignore storage unavailable */ }
     },
 
+    _isTransientZeroOrigin(win, winScreen, targetBounds) {
+        if (!win || !targetBounds || (targetBounds.left === 0 && targetBounds.top === 0)) {
+            return false;
+        }
+        try {
+            const rl = (typeof win.screenLeft === 'number') ? win.screenLeft : win.screenX;
+            const rt = (typeof win.screenTop === 'number') ? win.screenTop : win.screenY;
+            const wsLeft = winScreen ? (winScreen.left ?? winScreen.availLeft ?? 0) : 0;
+            const wsTop = winScreen ? (winScreen.top ?? winScreen.availTop ?? 0) : 0;
+            return (rl === 0 && rt === 0 && wsLeft === 0 && wsTop === 0);
+        } catch (e) {
+            return false;
+        }
+    },
+
     _removeWindowFromDesiredSecondaries(windowId) {
         if (!UI._isSafeWindowKey(windowId)) {
             return;
         }
+        try {
+            if (typeof window !== 'undefined' && window.localStorage &&
+                window.localStorage.getItem(UI._getDisplayProfileKey())) {
+                const profile = UI._loadDisplayProfile();
+                if (profile) {
+                    const nextSecondaries = profile.secondaries.filter(s => s.windowId !== windowId);
+                    if (nextSecondaries.length !== profile.secondaries.length) {
+                        profile.secondaries = nextSecondaries;
+                        profile.updatedAt = Date.now();
+                        UI._writeDisplayProfile(profile);
+                    }
+                }
+            }
+        } catch (e) { /* ignore storage unavailable */ }
         const desired = UI._loadDesiredSecondaries();
         if (desired.count <= 0) {
             return;
@@ -4178,17 +4187,6 @@ const UI = {
                 updatedAt: Date.now(),
             });
         }
-        try {
-            if (typeof window !== 'undefined' && window.localStorage &&
-                window.localStorage.getItem(UI._getDisplayProfileKey())) {
-                const profile = UI._loadDisplayProfile();
-                if (profile) {
-                    profile.secondaries = profile.secondaries.filter(s => s.windowId !== windowId);
-                    profile.updatedAt = Date.now();
-                    UI._writeDisplayProfile(profile);
-                }
-            }
-        } catch (e) { /* ignore storage unavailable */ }
     },
 
     _saveDisplayProfileFromPlan(screenPlan, layoutMap = null) {
@@ -4282,15 +4280,15 @@ const UI = {
             const win = UI.displayWindows.get(windowId);
             let winScreen = null;
             try { winScreen = win ? win.screen : null; } catch (e) { /* ignore cross-origin window */ }
-            const liveBounds = (win && !win.closed)
-                ? captureClientWindowState(win, UI.screenDetails, winScreen)
-                : null;
             const prevSec = prev ? prev.secondaries.find(s => s.windowId === windowId) : null;
-            const rawTarget = liveBounds ||
-                UI.windowTargetBounds.get(windowId) ||
+            const fallbackBounds = UI.windowTargetBounds.get(windowId) ||
                 UI._presence.getProbed(windowId)?.targetBounds ||
                 (prevSec ? prevSec.windowBounds : null) ||
                 null;
+            const liveBounds = (win && !win.closed && !UI._isTransientZeroOrigin(win, winScreen, fallbackBounds))
+                ? captureClientWindowState(win, UI.screenDetails, winScreen)
+                : null;
+            const rawTarget = liveBounds || fallbackBounds;
             const targetBounds = sanitizeSavedWindowBounds(rawTarget);
             const sLayout = (layoutMap && layoutMap.get(windowId)) || UI.savedMonitorLayout.get(windowId);
             const secDesktop = {
@@ -4319,20 +4317,54 @@ const UI = {
                 : [];
             const mergedWindows = [...windows, ...extraWindows];
             const mergedCount = Math.max(windows.length, screenPlan.screens.length - 1) + blockedCount;
-            let mergedLayout = baseLayout ? { ...baseLayout } : null;
-            if (blocked.layout) {
-                if (!mergedLayout && blocked.layout.primary) {
-                    mergedLayout = { primary: blocked.layout.primary };
-                }
-                if (mergedLayout) {
-                    for (const [k, v] of Object.entries(blocked.layout)) {
-                        if (!Object.prototype.hasOwnProperty.call(mergedLayout, k)) {
-                            mergedLayout[k] = v;
-                        }
+            const blockedPrimary = (blocked.layout && blocked.layout.primary &&
+                Number.isFinite(blocked.layout.primary.x) && Number.isFinite(blocked.layout.primary.y))
+                ? blocked.layout.primary
+                : (prev && prev.primary && prev.primary.desktop ? prev.primary.desktop : null);
+            const dx = blockedPrimary ? Math.round(blockedPrimary.x - primaryDesktop.x) : 0;
+            const dy = blockedPrimary ? Math.round(blockedPrimary.y - primaryDesktop.y) : 0;
+            const shiftedPrimaryDesktop = {
+                ...primaryDesktop,
+                x: primaryDesktop.x + dx,
+                y: primaryDesktop.y + dy,
+            };
+            const shiftedNextPrimary = {
+                ...nextPrimary,
+                desktop: shiftedPrimaryDesktop,
+            };
+            const shiftedSecondaries = secondaries.map(s => ({
+                ...s,
+                desktop: s.desktop ? { ...s.desktop, x: s.desktop.x + dx, y: s.desktop.y + dy } : s.desktop,
+            }));
+            let mergedLayout = {};
+            if (baseLayout) {
+                for (const [k, v] of Object.entries(baseLayout)) {
+                    if (v && Number.isFinite(v.x) && Number.isFinite(v.y)) {
+                        mergedLayout[k] = { ...v, x: v.x + dx, y: v.y + dy };
                     }
                 }
             }
-            const mergedSecondaries = [...secondaries];
+            if (!mergedLayout.primary) {
+                mergedLayout.primary = (shiftedPrimaryDesktop.serverWidth > 0 && shiftedPrimaryDesktop.serverHeight > 0)
+                    ? {
+                        x: shiftedPrimaryDesktop.x,
+                        y: shiftedPrimaryDesktop.y,
+                        serverWidth: shiftedPrimaryDesktop.serverWidth,
+                        serverHeight: shiftedPrimaryDesktop.serverHeight,
+                    }
+                    : { x: shiftedPrimaryDesktop.x, y: shiftedPrimaryDesktop.y };
+            }
+            if (blocked.layout) {
+                for (const [k, v] of Object.entries(blocked.layout)) {
+                    if (k !== 'primary' && !liveWindowIds.has(k) && v && Number.isFinite(v.x) && Number.isFinite(v.y)) {
+                        mergedLayout[k] = v;
+                    }
+                }
+            }
+            if (Object.keys(mergedLayout).length <= 1) {
+                mergedLayout = null;
+            }
+            const mergedSecondaries = [...shiftedSecondaries];
             for (const ew of extraWindows) {
                 const lEntry = (mergedLayout && Object.prototype.hasOwnProperty.call(mergedLayout, ew.windowId))
                     ? mergedLayout[ew.windowId]
@@ -4350,7 +4382,7 @@ const UI = {
                 primaryServerScreenId: pServerId,
                 knownServerScreenIds: knownServerIds,
                 settings: currentSettings,
-                primary: nextPrimary,
+                primary: shiftedNextPrimary,
                 singleScreenPrimaryBounds: prev ? prev.singleScreenPrimaryBounds : null,
                 secondaries: mergedSecondaries,
             });
@@ -4424,7 +4456,7 @@ const UI = {
         }
 
         const rfb = UI.rfb;
-        const hiDpiRaw = rfb ? rfb.enableHiDpi : UI._readConfiguredSettingForSecondary('enable_hidpi');
+        const hiDpiRaw = rfb ? rfb.enableHiDpi : UI.getSetting('enable_hidpi');
         if (hiDpiRaw !== null && typeof hiDpiRaw !== 'undefined') {
             params.set('enable_hidpi', String(normalizeBooleanSetting(hiDpiRaw, false)));
         }
@@ -4438,7 +4470,7 @@ const UI = {
 
         const resizeRaw = rfb
             ? (rfb.resizeSession ? 'remote' : (rfb.scaleViewport ? 'scale' : 'off'))
-            : UI._readConfiguredSettingForSecondary('resize');
+            : UI.getSetting('resize');
         if (resizeRaw !== null && typeof resizeRaw !== 'undefined') {
             params.set('resize', normalizeResizeMode(resizeRaw, 'remote'));
         }
@@ -4466,16 +4498,6 @@ const UI = {
         }
 
         return `${window.location.protocol}//${window.location.host}${basePath}screen.html?${params.toString()}`;
-    },
-
-    _boundsAreUsableForSecondary(bounds, screenDetails) {
-        return Boolean(resolveRestoredWindowBounds(
-            bounds,
-            screenDetails,
-            null,
-            UI._getOpenWindowRects(screenDetails),
-            { isSecondary: true, isExtended: true }
-        ));
     },
 
     _restoreDesiredSecondaryMonitors(desired, mergeWithExisting = false) {

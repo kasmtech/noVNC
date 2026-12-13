@@ -1142,6 +1142,123 @@ describe('Client Display Profile, Window State, and Relative Placement Persisten
         expect(UI.getSetting('enable_hidpi')).to.equal(false);
         expect(UI.getSetting('resize')).to.equal('scale');
         expect(document.getElementById('noVNC_setting_enable_hidpi').checked).to.equal(false);
+
+        // Changing Scaling Mode while disconnected must still persist across PWA reloads
+        UI.forceSetting('resize', 'off', false);
+        UI.applyResizeMode();
+        expect(UI._loadDisplayProfile().settings.resize).to.equal('off');
+        setTestSearch('?path=vnc/websockify&resize=remote&enable_hidpi=true');
+        UI.initSettings();
+        expect(UI.getSetting('resize')).to.equal('off');
         setTestSearch('');
+    });
+
+    it('should preserve non-overlapping primary and secondary desktop coordinates during partial popup blocks', function () {
+        setupConnectionSettings();
+        const profileKey = UI._getDisplayProfileKey();
+        const desiredKey = UI._getDesiredSecondariesKey();
+        const monLeft = { availLeft: 0, availTop: 0, availWidth: 1920, availHeight: 1080, width: 1920, height: 1080, label: 'Left' };
+        const monCenter = { availLeft: 1920, availTop: 0, availWidth: 2560, availHeight: 1440, width: 2560, height: 1440, label: 'Center' };
+        const monRight = { availLeft: 4480, availTop: 0, availWidth: 1920, availHeight: 1080, width: 1920, height: 1080, label: 'Right' };
+        overrideProp(window, 'screen', { ...monCenter, isExtended: true });
+        UI.screenDetails = { screens: [monLeft, monCenter, monRight], currentScreen: monCenter };
+
+        // Simulate saved 3-monitor layout: secLeft(0,0), primary(1920,0), secRight(4480,0)
+        // where secLeft was popup-blocked and secRight is live at (2560, 0) in 2-screen server coords
+        UI.savedServerScreens = { primaryServerScreenId: 0, knownServerScreenIds: [0, 1, 2] };
+        UI._blockedDesiredSecondaries = {
+            count: 1,
+            windows: [{
+                windowId: 'sec-left',
+                targetBounds: { left: 0, top: 0, width: 1920, height: 1080, innerWidth: 1920, innerHeight: 1044, isMaximized: true },
+            }],
+            layout: {
+                primary: { x: 1920, y: 0, serverWidth: 2560, serverHeight: 1404 },
+                'sec-left': { x: 0, y: 0, serverWidth: 1920, serverHeight: 1044 },
+                'sec-right': { x: 4480, y: 0, serverWidth: 1920, serverHeight: 1044 },
+            },
+            updatedAt: Date.now(),
+        };
+        UI.registeredWindows = new Map([['primary', 'primary'], ['srv-right', 'sec-right']]);
+        UI.displayWindows = new Map([
+            ['primary', 'primary'],
+            ['sec-right', { closed: false, screenLeft: 4480, screenTop: 0, outerWidth: 1920, outerHeight: 1080, innerWidth: 1920, innerHeight: 1044, screen: monRight }],
+        ]);
+        const mockPlan = {
+            screens: [
+                { screenID: 'primary', x: 0, y: 0, serverWidth: 2560, serverHeight: 1404, pixelRatio: 1 },
+                { screenID: 'srv-right', x: 2560, y: 0, serverWidth: 1920, serverHeight: 1044, pixelRatio: 1 },
+            ],
+        };
+        UI._saveDisplayProfileFromPlan(mockPlan, new Map([['primary', { x: 0, y: 0 }], ['sec-right', { x: 2560, y: 0 }]]));
+
+        const savedProfile = JSON.parse(window.localStorage.getItem(profileKey));
+        const savedDesired = JSON.parse(window.localStorage.getItem(desiredKey));
+        expect(savedProfile.primary.desktop.x).to.equal(1920);
+        expect(savedDesired.layout.primary.x).to.equal(1920);
+        expect(savedDesired.layout['sec-left'].x).to.equal(0);
+        expect(savedDesired.layout['sec-right'].x).to.equal(4480);
+    });
+
+    it('should build secondary URL from restored display settings, guard SecurityError storage, ignore transient (0,0) alive bounds, and ignore foreign primary_active during unload', function () {
+        setupConnectionSettings();
+        setTestSearch('?path=vnc/websockify&resize=remote&enable_hidpi=true');
+        const profileKey = UI._getDisplayProfileKey();
+        window.localStorage.setItem(profileKey, JSON.stringify({
+            version: 1,
+            updatedAt: Date.now(),
+            settings: { enableHiDpi: false, resize: 'scale' },
+            primary: null,
+            secondaries: [],
+        }));
+        UI.initSettings();
+        UI.rfb = undefined;
+        const secUrl = new URL(UI._buildSecondaryUrl('sec-test-1', { left: 1920, top: 0, width: 1920, height: 1080 }, true));
+        expect(secUrl.searchParams.get('enable_hidpi')).to.equal('false');
+        expect(secUrl.searchParams.get('resize')).to.equal('scale');
+        setTestSearch('');
+
+        // Guarded localStorage when SecurityError is thrown
+        const origLS = Object.getOwnPropertyDescriptor(window, 'localStorage');
+        overrideProp(window, 'localStorage', {
+            getItem() { throw new Error('SecurityError'); },
+            setItem() { throw new Error('SecurityError'); },
+            removeItem() { throw new Error('SecurityError'); },
+        });
+        expect(UI._capturePrimaryWindowBounds()).to.equal(null);
+        expect(UI._restorePrimaryWindowState(false)).to.equal(false);
+        expect(ScreenUI._readWindowBounds()).to.equal(null);
+        if (origLS) {
+            Object.defineProperty(window, 'localStorage', origLS);
+        }
+
+        // Transient (0,0) secondary_alive must not clobber non-(0,0) target bounds for an open window
+        UI.displayWindows = new Map([['primary', 'primary'], ['sec-open-1', { closed: false }]]);
+        UI.windowTargetBounds = new Map([['sec-open-1', { left: -1920, top: 0, width: 1920, height: 1080 }]]);
+        UI._presence._onSecondaryAlive({
+            windowId: 'sec-open-1',
+            targetBounds: { left: 0, top: 0, width: 800, height: 600 },
+        });
+        expect(UI.windowTargetBounds.get('sec-open-1').left).to.equal(-1920);
+
+        // Multi-primary: foreign primary_active must NOT cancel Primary A's primary_unloading timer
+        const origScreenRfb = ScreenUI.rfb;
+        ScreenUI.rfb = { disconnect() {}, removeEventListener() {} };
+        ScreenUI._registrationConfirmed = true;
+        ScreenUI.lastPrimaryScreenID = 'primary-A';
+        ScreenUI._terminatingFromPrimary = false;
+        let closedWin = false;
+        const origClose = window.close;
+        overrideProp(window, 'close', () => { closedWin = true; });
+        ScreenUI.handleControlMessage({
+            data: { eventType: 'primary_unloading', primaryScreenID: 'primary-A', sessionScope: ScreenUI._getSessionScope() },
+        });
+        ScreenUI.handleControlMessage({
+            data: { eventType: 'primary_active', primaryScreenID: 'primary-B', sessionScope: ScreenUI._getSessionScope() },
+        });
+        clock.tick(550);
+        expect(closedWin).to.equal(true);
+        ScreenUI.rfb = origScreenRfb;
+        overrideProp(window, 'close', origClose);
     });
 });

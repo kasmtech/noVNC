@@ -5,6 +5,7 @@ import { isTouchDevice, isSafari, hasScrollbarGutter, dragThreshold, supportsBin
 import { MouseButtonMapper, XVNC_BUTTONS } from "../core/mousebuttonmapper.js";
 import * as Log from '../core/util/logging.js';
 import {
+    applyWindowBoundsToWindow,
     captureClientWindowState,
     deriveConnectionID,
     normalizeAntiAliasing,
@@ -12,6 +13,8 @@ import {
     normalizeIntSetting,
     normalizeResizeMode,
     normalizeWaylandRect,
+    readLocalStorageItem,
+    windowBoundsSignature,
 } from '../core/util/multi-monitor.js';
 import {showNotification} from "../core/util/notifications";
 
@@ -86,7 +89,7 @@ const UI = {
     },
 
     _readWindowBounds() {
-        if (typeof window === 'undefined' || window.localStorage.getItem('autoPlacement') !== null) {
+        if (typeof window === 'undefined' || readLocalStorageItem('autoPlacement') !== null) {
             return null;
         }
         return captureClientWindowState(window, null, window.screen);
@@ -99,13 +102,6 @@ const UI = {
         }
     },
 
-    _boundsSignature(bounds) {
-        if (!bounds) {
-            return '';
-        }
-        return `${bounds.left},${bounds.top},${bounds.width},${bounds.height},${bounds.innerWidth},${bounds.innerHeight}`;
-    },
-
     _postSecondaryBoundsChanged() {
         if (!UI.rfb || !UI.connected) {
             return;
@@ -114,7 +110,7 @@ const UI = {
         if (!bounds) {
             return;
         }
-        const sig = UI._boundsSignature(bounds);
+        const sig = windowBoundsSignature(bounds);
         if (sig === UI._lastBoundsSig) {
             return;
         }
@@ -144,7 +140,7 @@ const UI = {
         if (typeof window === 'undefined') {
             return;
         }
-        UI._lastBoundsSig = UI._boundsSignature(UI._readWindowBounds());
+        UI._lastBoundsSig = windowBoundsSignature(UI._readWindowBounds());
         UI._onBoundsResizeHandler = () => {
             clearTimeout(UI._boundsResizeTimer);
             UI._boundsResizeTimer = setTimeout(() => {
@@ -201,7 +197,7 @@ const UI = {
         UI.controlChannel.addEventListener('message', UI.handleControlMessage);
     },
 
-    _postSecondaryAlive() {
+    _postSecondaryAlive(targetBoundsOverride = null) {
         UI._initControlChannel();
         if (!UI.controlChannel) {
             return;
@@ -217,7 +213,7 @@ const UI = {
                 screenID: UI.screenID || (UI.screen && UI.screen.screenID) || null,
                 primaryScreenID: UI.lastPrimaryScreenID || UI._pendingPrimaryScreenID || null,
                 sessionScope: UI._getSessionScope(),
-                targetBounds: UI._readWindowBounds(),
+                targetBounds: targetBoundsOverride || UI._readWindowBounds(),
             });
         } catch (e) { /* ignore closed channel */ }
     },
@@ -291,7 +287,7 @@ const UI = {
         UI.addDefaultHandlers();
         UI.updateVisualState('disconnected');
 
-        const webui_mode = window.localStorage.getItem('theme')?.toLowerCase() || 'dark'
+        const webui_mode = readLocalStorageItem('theme')?.toLowerCase() || 'dark'
         document.getElementById('screen').classList.add(webui_mode);
 
     },
@@ -456,36 +452,8 @@ const UI = {
                             innerHeight: clampedIH,
                             didMove: false
                         };
-                        const rawCurL = (typeof window.screenLeft === 'number') ? window.screenLeft : window.screenX;
-                        const rawCurT = (typeof window.screenTop === 'number') ? window.screenTop : window.screenY;
-                        const curW = window.outerWidth || window.innerWidth || 0;
-                        const curH = window.outerHeight || window.innerHeight || 0;
-                        const normCur = normalizeWaylandRect(rawCurL, rawCurT, curW, curH, window.screen);
-                        const curL = normCur ? normCur.left : rawCurL;
-                        const curT = normCur ? normCur.top : rawCurT;
-                        const needsMove = !Number.isFinite(curL) || !Number.isFinite(curT) ||
-                            Math.abs(curL - parsedTarget.left) > 4 || Math.abs(curT - parsedTarget.top) > 4;
-                        const needsResize = parsedTarget.width > 0 && parsedTarget.height > 0 &&
-                            (Math.abs(curW - parsedTarget.width) > 4 || Math.abs(curH - parsedTarget.height) > 4);
-                        if (needsMove) {
-                            window.moveTo(parsedTarget.left, parsedTarget.top);
-                            parsedTarget.didMove = true;
-                        }
-                        if ((needsMove || needsResize) && parsedTarget.width > 0 && parsedTarget.height > 0) {
-                            window.resizeTo(parsedTarget.width, parsedTarget.height);
-                        }
-                        if (parsedTarget.innerWidth > 0 && parsedTarget.innerHeight > 0 &&
-                            window.innerWidth > 0 && window.outerWidth >= window.innerWidth) {
-                            const chromeW = window.outerWidth - window.innerWidth;
-                            const chromeH = window.outerHeight - window.innerHeight;
-                            if (Math.abs(window.innerWidth - parsedTarget.innerWidth) > 2 ||
-                                Math.abs(window.innerHeight - parsedTarget.innerHeight) > 2) {
-                                window.resizeTo(
-                                    parsedTarget.innerWidth + chromeW,
-                                    parsedTarget.innerHeight + chromeH
-                                );
-                            }
-                        }
+                        const applied = applyWindowBoundsToWindow(window, parsedTarget);
+                        parsedTarget.didMove = applied.didMove;
                     }
                 }
                 if (hadTargetParams &&
@@ -501,7 +469,8 @@ const UI = {
         }
 
         let details = null
-        const initialAutoPlacementValue = window.localStorage.getItem('autoPlacement')
+        let initialTargetBounds = null
+        const initialAutoPlacementValue = readLocalStorageItem('autoPlacement')
         if (initialAutoPlacementValue === null) {
             const rawRepL = (typeof window.screenLeft === 'number') ? window.screenLeft : window.screenX;
             const rawRepT = (typeof window.screenTop === 'number') ? window.screenTop : window.screenY;
@@ -517,6 +486,14 @@ const UI = {
                 repTop = parsedTarget.top;
                 if (parsedTarget.width > 0) repWidth = parsedTarget.width;
                 if (parsedTarget.height > 0) repHeight = parsedTarget.height;
+                initialTargetBounds = {
+                    left: repLeft,
+                    top: repTop,
+                    width: repWidth,
+                    height: repHeight,
+                    innerWidth: parsedTarget.innerWidth || (window.innerWidth || 0),
+                    innerHeight: parsedTarget.innerHeight || (window.innerHeight || 0),
+                };
             }
             details = {
                 left: repLeft,
@@ -607,7 +584,7 @@ const UI = {
         UI.screen = screen
         document.querySelector('title').textContent = 'Display ' + UI.screenID
         window.name = UI.screenID
-        UI._postSecondaryAlive();
+        UI._postSecondaryAlive(initialTargetBounds);
 
         if (supportsBinaryClipboard()) {
             // explicitly request permission to the clipboard
@@ -659,11 +636,13 @@ const UI = {
                 }
                 break;
             case 'primary_active':
-                UI._cancelPrimaryUnloadClose();
+                if (UI._matchesPrimaryOrUnconfirmed(event.data.primaryScreenID || event.data.screenID)) {
+                    UI._cancelPrimaryUnloadClose();
+                }
                 break;
             case 'probe_secondaries':
                 UI._cancelPrimaryUnloadClose();
-                if (UI.autoReattach || UI.rfb || (UI._getWindowId() && window.localStorage.getItem('autoPlacement') === null)) {
+                if (UI.autoReattach || UI.rfb || (UI._getWindowId() && readLocalStorageItem('autoPlacement') === null)) {
                     UI._postSecondaryAlive();
                 }
                 break;
@@ -676,8 +655,10 @@ const UI = {
                 }
                 break;
             case 'primaryconnected':
-                UI._cancelPrimaryUnloadClose();
-                if (UI.autoReattach || (UI._getWindowId() && window.localStorage.getItem('autoPlacement') === null)) {
+                if (UI._matchesPrimaryOrUnconfirmed(event.data.primaryScreenID || event.data.screenID)) {
+                    UI._cancelPrimaryUnloadClose();
+                }
+                if (UI.autoReattach || (UI._getWindowId() && readLocalStorageItem('autoPlacement') === null)) {
                     const incomingPrimaryId = event.data.screenID || null;
                     if (UI.rfb) {
                         const activePrimaryId = UI.lastPrimaryScreenID || UI._pendingPrimaryScreenID;
@@ -902,7 +883,7 @@ const UI = {
 }
 
 UI.prime();
-const initialAutoPlacementValue = window.localStorage.getItem('autoPlacement');
+const initialAutoPlacementValue = readLocalStorageItem('autoPlacement');
 const initialAutoConnect = (typeof window !== 'undefined' && window.location && window.location.search)
     ? new URLSearchParams(window.location.search).get('autoConnect') === '1'
     : false;

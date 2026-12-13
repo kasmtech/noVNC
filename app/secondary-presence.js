@@ -380,7 +380,15 @@ export class SecondaryPresenceTracker {
             lastSeenAt: Date.now(),
         });
         if (hasValidBounds(data.targetBounds)) {
-            this._hooks.setTargetBounds(data.windowId, data.targetBounds);
+            const existingBounds = typeof this._hooks.getTargetBounds === 'function'
+                ? this._hooks.getTargetBounds(data.windowId)
+                : null;
+            const isTransientZero = displayWindows.has(data.windowId) &&
+                data.targetBounds.left === 0 && data.targetBounds.top === 0 &&
+                existingBounds && (existingBounds.left !== 0 || existingBounds.top !== 0);
+            if (!isTransientZero) {
+                this._hooks.setTargetBounds(data.windowId, data.targetBounds);
+            }
         }
 
         if (isConnectingOrConnected) {

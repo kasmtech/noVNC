@@ -931,3 +931,81 @@ export function reconstructSavedDesktopLayout(savedLayoutMap, items) {
 
     return { matchedCount: matched.length, allMatched: unmatched.length === 0 };
 }
+
+/**
+ * Build a compact comparison key for window position and inner/outer size.
+ */
+export function windowBoundsSignature(bounds) {
+    if (!bounds) {
+        return '';
+    }
+    return `${bounds.left},${bounds.top},${bounds.width},${bounds.height},${bounds.innerWidth},${bounds.innerHeight}`;
+}
+
+/**
+ * Move and resize a browser window to match `target` bounds, compensating for
+ * browser chrome when exact inner viewport dimensions are provided.
+ * @returns {{ didMove: boolean, didResize: boolean }}
+ */
+export function applyWindowBoundsToWindow(win, target, { currentRect = null, skipInnerIfMaximized = false } = {}) {
+    const result = { didMove: false, didResize: false };
+    if (!win || !target) {
+        return result;
+    }
+    try {
+        let curL = currentRect ? currentRect.left : NaN;
+        let curT = currentRect ? currentRect.top : NaN;
+        let curW = currentRect ? currentRect.width : 0;
+        let curH = currentRect ? currentRect.height : 0;
+        if (!currentRect) {
+            const rawL = (typeof win.screenLeft === 'number') ? win.screenLeft : win.screenX;
+            const rawT = (typeof win.screenTop === 'number') ? win.screenTop : win.screenY;
+            curW = win.outerWidth || win.innerWidth || 0;
+            curH = win.outerHeight || win.innerHeight || 0;
+            const normCur = normalizeWaylandRect(rawL, rawT, curW, curH, win.screen);
+            curL = normCur ? normCur.left : rawL;
+            curT = normCur ? normCur.top : rawT;
+        }
+        const needsMove = !Number.isFinite(curL) || !Number.isFinite(curT) ||
+            Math.abs(curL - target.left) > 4 || Math.abs(curT - target.top) > 4;
+        const hasTargetSize = target.width > 0 && target.height > 0;
+        const needsResize = hasTargetSize &&
+            (!(curW > 0 && curH > 0) || Math.abs(curW - target.width) > 4 || Math.abs(curH - target.height) > 4);
+        if (needsMove && typeof win.moveTo === 'function') {
+            win.moveTo(target.left, target.top);
+            result.didMove = true;
+        }
+        if ((needsMove || needsResize) && hasTargetSize && typeof win.resizeTo === 'function') {
+            win.resizeTo(target.width, target.height);
+            result.didResize = true;
+        }
+        if (!(skipInnerIfMaximized && target.isMaximized) &&
+            target.innerWidth > 0 && target.innerHeight > 0 &&
+            typeof win.resizeTo === 'function' &&
+            win.innerWidth > 0 && win.outerWidth >= win.innerWidth) {
+            const chromeW = win.outerWidth - win.innerWidth;
+            const chromeH = win.outerHeight - win.innerHeight;
+            if (Math.abs(win.innerWidth - target.innerWidth) > 2 ||
+                Math.abs(win.innerHeight - target.innerHeight) > 2) {
+                win.resizeTo(target.innerWidth + chromeW, target.innerHeight + chromeH);
+                result.didResize = true;
+            }
+        }
+    } catch (e) { /* ignore browser window move/resize restrictions */ }
+    return result;
+}
+
+/**
+ * Safely read a value from `window.localStorage`, returning `fallback` when
+ * storage is unavailable or blocked (e.g. `SecurityError`).
+ */
+export function readLocalStorageItem(key, fallback = null) {
+    try {
+        if (typeof window === 'undefined' || !window.localStorage) {
+            return fallback;
+        }
+        return window.localStorage.getItem(key);
+    } catch (e) {
+        return fallback;
+    }
+}

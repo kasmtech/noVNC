@@ -445,7 +445,7 @@ const UI = {
             UI._initScreenDetailsPermission();
         }
 
-        const initialAutoPlacementValue = window.localStorage.getItem('autoPlacement')
+        const initialAutoPlacementValue = readLocalStorageItem('autoPlacement');
         if (initialAutoPlacementValue === null) {
             document.getElementById("noVNC_auto_placement").checked = true
         }
@@ -4136,20 +4136,17 @@ const UI = {
         if (!UI._isSafeWindowKey(windowId)) {
             return;
         }
-        try {
-            if (typeof window !== 'undefined' && window.localStorage &&
-                window.localStorage.getItem(UI._getDisplayProfileKey())) {
-                const profile = UI._loadDisplayProfile();
-                if (profile) {
-                    const nextSecondaries = profile.secondaries.filter(s => s.windowId !== windowId);
-                    if (nextSecondaries.length !== profile.secondaries.length) {
-                        profile.secondaries = nextSecondaries;
-                        profile.updatedAt = Date.now();
-                        UI._writeDisplayProfile(profile);
-                    }
+        if (readLocalStorageItem(UI._getDisplayProfileKey())) {
+            const profile = UI._loadDisplayProfile();
+            if (profile) {
+                const nextSecondaries = profile.secondaries.filter(s => s.windowId !== windowId);
+                if (nextSecondaries.length !== profile.secondaries.length) {
+                    profile.secondaries = nextSecondaries;
+                    profile.updatedAt = Date.now();
+                    UI._writeDisplayProfile(profile);
                 }
             }
-        } catch (e) { /* ignore storage unavailable */ }
+        }
         const desired = UI._loadDesiredSecondaries();
         if (desired.count <= 0) {
             return;
@@ -4514,8 +4511,15 @@ const UI = {
         const nextLayout = new Map();
         const nextDims = new Map();
         if (mergeWithExisting && UI.savedMonitorLayout.size > 0) {
+            const desiredPrimary = (desired.layout && desired.layout.primary &&
+                Number.isFinite(desired.layout.primary.x) && Number.isFinite(desired.layout.primary.y))
+                ? desired.layout.primary
+                : null;
+            const currentPrimary = UI.savedMonitorLayout.get('primary');
+            const dx = (desiredPrimary && currentPrimary) ? Math.round(desiredPrimary.x - currentPrimary.x) : 0;
+            const dy = (desiredPrimary && currentPrimary) ? Math.round(desiredPrimary.y - currentPrimary.y) : 0;
             for (const [k, v] of UI.savedMonitorLayout.entries()) {
-                nextLayout.set(k, { x: v.x, y: v.y });
+                nextLayout.set(k, { x: v.x + dx, y: v.y + dy });
                 const d = UI.savedMonitorDimensions.get(k);
                 if (d) {
                     nextDims.set(k, { serverWidth: d.serverWidth, serverHeight: d.serverHeight });
@@ -4723,17 +4727,14 @@ const UI = {
         } catch (err) {
             Log.Debug('Failed to persist server screens: ' + err);
         }
-        try {
-            if (typeof window !== 'undefined' && window.localStorage &&
-                window.localStorage.getItem(UI._getDisplayProfileKey())) {
-                const profile = UI._loadDisplayProfile();
-                if (profile) {
-                    profile.primaryServerScreenId = pId;
-                    profile.knownServerScreenIds = known;
-                    UI._writeDisplayProfile(profile);
-                }
+        if (readLocalStorageItem(UI._getDisplayProfileKey())) {
+            const profile = UI._loadDisplayProfile();
+            if (profile) {
+                profile.primaryServerScreenId = pId;
+                profile.knownServerScreenIds = known;
+                UI._writeDisplayProfile(profile);
             }
-        } catch (err) { /* ignore storage unavailable */ }
+        }
     },
 
     _loadSavedMonitorLayout() {

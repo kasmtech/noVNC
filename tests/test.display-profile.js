@@ -2,11 +2,14 @@
 const expect = chai.expect;
 
 import {
+    applyWindowBoundsToWindow,
     sanitizeSavedWindowBounds,
     captureClientWindowState,
     matchPhysicalScreen,
+    readLocalStorageItem,
     resolveRestoredWindowBounds,
     reconstructSavedDesktopLayout,
+    windowBoundsSignature,
 } from '../core/util/multi-monitor.js';
 import UI from '../app/ui.js';
 import ScreenUI from '../app/ui_screen.js';
@@ -103,7 +106,15 @@ describe('Client Display Profile, Window State, and Relative Placement Persisten
             'enable_hidpi', 'anti_aliasing', 'video_quality', 'enable_webp',
             'video_rendering_mode', 'shared', 'compression', 'quality',
         ]) {
-            ensureEl('noVNC_setting_' + key, 'input');
+            ensureEl('noVNC_setting_' + key, key === 'resize' ? 'select' : 'input');
+        }
+        const resizeEl = document.getElementById('noVNC_setting_resize');
+        if (resizeEl && resizeEl.options && resizeEl.options.length === 0) {
+            for (const v of ['off', 'scale', 'remote']) {
+                const opt = document.createElement('option');
+                opt.value = v;
+                resizeEl.appendChild(opt);
+            }
         }
         ensureEl('noVNC_displays');
         ensureEl('noVNC_connection_stats');
@@ -556,14 +567,6 @@ describe('Client Display Profile, Window State, and Relative Placement Persisten
     });
 
     it('should automatically restore primary window state, secondary monitors, resolutions, relative layout, and server screen IDs on cold autoconnect', function () {
-        const resizeEl = document.getElementById('noVNC_setting_resize');
-        if (resizeEl && resizeEl.options && resizeEl.options.length === 0) {
-            for (const v of ['off', 'scale', 'remote']) {
-                const opt = document.createElement('option');
-                opt.value = v;
-                resizeEl.appendChild(opt);
-            }
-        }
         setupConnectionSettings();
         const mmCanvas = document.getElementById('noVNC_multiMonitorWidget');
         mmCanvas.width = 700;
@@ -732,14 +735,6 @@ describe('Client Display Profile, Window State, and Relative Placement Persisten
     });
 
     it('should preserve saved layout when autoconnect popups are blocked and restore on first user gesture', function () {
-        const resizeEl = document.getElementById('noVNC_setting_resize');
-        if (resizeEl && resizeEl.options && resizeEl.options.length === 0) {
-            for (const v of ['off', 'scale', 'remote']) {
-                const opt = document.createElement('option');
-                opt.value = v;
-                resizeEl.appendChild(opt);
-            }
-        }
         setupConnectionSettings();
         const mmCanvas = document.getElementById('noVNC_multiMonitorWidget');
         mmCanvas.width = 700;
@@ -803,14 +798,6 @@ describe('Client Display Profile, Window State, and Relative Placement Persisten
     });
 
     it('should update localStorage display profile on live window move/resize and secondary_bounds_changed', function () {
-        const resizeEl = document.getElementById('noVNC_setting_resize');
-        if (resizeEl && resizeEl.options && resizeEl.options.length === 0) {
-            for (const v of ['off', 'scale', 'remote']) {
-                const opt = document.createElement('option');
-                opt.value = v;
-                resizeEl.appendChild(opt);
-            }
-        }
         setupConnectionSettings();
         const mmCanvas = document.getElementById('noVNC_multiMonitorWidget');
         mmCanvas.width = 700;
@@ -887,14 +874,6 @@ describe('Client Display Profile, Window State, and Relative Placement Persisten
     });
 
     it('should persist 1-display window bounds and keep docked multi-display profile intact when undocked', function () {
-        const resizeEl = document.getElementById('noVNC_setting_resize');
-        if (resizeEl && resizeEl.options && resizeEl.options.length === 0) {
-            for (const v of ['off', 'scale', 'remote']) {
-                const opt = document.createElement('option');
-                opt.value = v;
-                resizeEl.appendChild(opt);
-            }
-        }
         setupConnectionSettings();
         const laptopMon = { availLeft: 0, availTop: 0, availWidth: 1920, availHeight: 1080, width: 1920, height: 1080, label: 'Laptop' };
         const extMon = { availLeft: 1920, availTop: 0, availWidth: 2560, availHeight: 1440, width: 2560, height: 1440, label: 'External' };
@@ -978,14 +957,6 @@ describe('Client Display Profile, Window State, and Relative Placement Persisten
     });
 
     it('should auto-close secondary on primary unload while keeping profile, survive primary reload, and clear on secondary close', function () {
-        const resizeEl = document.getElementById('noVNC_setting_resize');
-        if (resizeEl && resizeEl.options && resizeEl.options.length === 0) {
-            for (const v of ['off', 'scale', 'remote']) {
-                const opt = document.createElement('option');
-                opt.value = v;
-                resizeEl.appendChild(opt);
-            }
-        }
         setupConnectionSettings();
         const mmCanvas = document.getElementById('noVNC_multiMonitorWidget');
         mmCanvas.width = 700;
@@ -1096,14 +1067,6 @@ describe('Client Display Profile, Window State, and Relative Placement Persisten
     });
 
     it('should persist enable_hidpi and resize settings across PWA reloads even when URL defaults are present', function () {
-        const resizeEl = document.getElementById('noVNC_setting_resize');
-        if (resizeEl && resizeEl.options && resizeEl.options.length === 0) {
-            for (const v of ['off', 'scale', 'remote']) {
-                const opt = document.createElement('option');
-                opt.value = v;
-                resizeEl.appendChild(opt);
-            }
-        }
         setupConnectionSettings();
         setTestSearch('?path=vnc/websockify&resize=remote&enable_hidpi=true');
         UI.initSettings();
@@ -1260,5 +1223,84 @@ describe('Client Display Profile, Window State, and Relative Placement Persisten
         expect(closedWin).to.equal(true);
         ScreenUI.rfb = origScreenRfb;
         overrideProp(window, 'close', origClose);
+    });
+
+    it('should cover windowBoundsSignature, applyWindowBoundsToWindow, readLocalStorageItem fallback, _isTransientZeroOrigin, and mergeWithExisting layout alignment', function () {
+        // windowBoundsSignature
+        expect(windowBoundsSignature(null)).to.equal('');
+        expect(windowBoundsSignature({
+            left: 10, top: 20, width: 1280, height: 800, innerWidth: 1280, innerHeight: 740,
+        })).to.equal('10,20,1280,800,1280,740');
+
+        // applyWindowBoundsToWindow: chrome-compensated inner resize when not maximized
+        const resizeCalls = [];
+        const moveCalls = [];
+        const mockWin = {
+            screenLeft: 0, screenTop: 0, outerWidth: 1200, outerHeight: 800,
+            innerWidth: 1200, innerHeight: 740, screen: { availLeft: 0, availTop: 0 },
+            moveTo(x, y) { moveCalls.push([x, y]); this.screenLeft = x; this.screenTop = y; },
+            resizeTo(w, h) { resizeCalls.push([w, h]); this.outerWidth = w; this.outerHeight = h; this.innerWidth = w; this.innerHeight = h - 60; },
+        };
+        const res1 = applyWindowBoundsToWindow(mockWin, {
+            left: 100, top: 50, width: 1200, height: 800, innerWidth: 1200, innerHeight: 760, isMaximized: false,
+        });
+        expect(res1.didMove).to.equal(true);
+        expect(res1.didResize).to.equal(true);
+        expect(resizeCalls[resizeCalls.length - 1]).to.deep.equal([1200, 820]);
+
+        // applyWindowBoundsToWindow: skipInnerIfMaximized skips inner chrome resize when maximized
+        const maxCalls = [];
+        const mockMaxWin = {
+            screenLeft: 0, screenTop: 0, outerWidth: 1920, outerHeight: 1080,
+            innerWidth: 1920, innerHeight: 1020, screen: { availLeft: 0, availTop: 0 },
+            moveTo() {},
+            resizeTo(w, h) { maxCalls.push([w, h]); },
+        };
+        applyWindowBoundsToWindow(mockMaxWin, {
+            left: 0, top: 0, width: 1920, height: 1080, innerWidth: 1920, innerHeight: 1044, isMaximized: true,
+        }, { skipInnerIfMaximized: true });
+        expect(maxCalls.length).to.equal(0);
+
+        // readLocalStorageItem fallback on SecurityError
+        const origLS = Object.getOwnPropertyDescriptor(window, 'localStorage');
+        overrideProp(window, 'localStorage', {
+            getItem() { throw new Error('SecurityError'); },
+        });
+        expect(readLocalStorageItem('anyKey', 'fallbackVal')).to.equal('fallbackVal');
+        if (origLS) {
+            Object.defineProperty(window, 'localStorage', origLS);
+        }
+
+        // UI._isTransientZeroOrigin & _getOpenWindowRects fallback to targetBounds
+        const transientPopup = {
+            closed: false, screenLeft: 0, screenTop: 0, outerWidth: 800, outerHeight: 600,
+            screen: { left: 0, top: 0, availLeft: 0, availTop: 0 },
+        };
+        UI.displayWindows = new Map([['primary', 'primary'], ['sec-tz', transientPopup]]);
+        UI.windowTargetBounds = new Map([['sec-tz', { left: 1920, top: 0, width: 1920, height: 1080 }]]);
+        expect(UI._isTransientZeroOrigin(transientPopup, transientPopup.screen, UI.windowTargetBounds.get('sec-tz'))).to.equal(true);
+        const openRects = UI._getOpenWindowRects(null);
+        expect(openRects.some(r => r.left === 1920 && r.width === 800)).to.equal(true);
+
+        // mergeWithExisting in _restoreDesiredSecondaryMonitors aligns active subset to desired.layout.primary
+        UI.savedMonitorLayout = new Map([['primary', { x: 0, y: 0 }], ['sec-right', { x: 2560, y: 0 }]]);
+        UI.savedMonitorDimensions = new Map([
+            ['primary', { serverWidth: 2560, serverHeight: 1404 }],
+            ['sec-right', { serverWidth: 1920, serverHeight: 1044 }],
+        ]);
+        overrideProp(window, 'open', () => ({ closed: false }));
+        const openedMerged = UI._restoreDesiredSecondaryMonitors({
+            count: 1,
+            windows: [{ windowId: 'sec-left', targetBounds: { left: 0, top: 0, width: 1920, height: 1080 } }],
+            layout: {
+                primary: { x: 1920, y: 0, serverWidth: 2560, serverHeight: 1404 },
+                'sec-left': { x: 0, y: 0, serverWidth: 1920, serverHeight: 1044 },
+            },
+        }, true);
+        expect(openedMerged).to.equal(1);
+        expect(UI.savedMonitorLayout.get('primary').x).to.equal(1920);
+        expect(UI.savedMonitorLayout.get('sec-right').x).to.equal(4480);
+        const restoredLeft = Array.from(UI.savedMonitorLayout.entries()).find(([k]) => k !== 'primary' && k !== 'sec-right');
+        expect(restoredLeft[1].x).to.equal(0);
     });
 });

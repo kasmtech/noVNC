@@ -108,6 +108,23 @@ export class SecondaryPresenceTracker {
         }
     }
 
+    announcePrimaryUnloading(primaryScreenID) {
+        this.init();
+        if (!this._channel) {
+            return;
+        }
+        try {
+            this._channel.postMessage({
+                eventType: 'primary_unloading',
+                instanceId: this.instanceId,
+                primaryScreenID: primaryScreenID || null,
+                sessionScope: this._hooks.getSessionScope(),
+            });
+        } catch (err) {
+            // Ignore channel failures during unload.
+        }
+    }
+
     markRegistered(windowId) {
         if (windowId) {
             this._clearTimersForWindow(windowId);
@@ -225,6 +242,11 @@ export class SecondaryPresenceTracker {
                     this._onSecondaryAlive(data);
                 }
                 break;
+            case 'secondary_bounds_changed':
+                if (this._hooks.isSafeWindowKey(data.windowId) && hasValidBounds(data.targetBounds)) {
+                    this._onSecondaryBoundsChanged(data);
+                }
+                break;
             case 'secondaryclosed':
                 if (this._hooks.isSafeWindowKey(data.windowId)) {
                     this._onSecondaryClosed(data);
@@ -293,6 +315,37 @@ export class SecondaryPresenceTracker {
         }
     }
 
+    _isOwnedByForeignPrimary(data, hasRfb, thisPrimaryId) {
+        if (hasRfb && data.primaryScreenID && thisPrimaryId && data.primaryScreenID !== thisPrimaryId) {
+            return true;
+        }
+        const foreignOwner = this._foreignSecondaryWindows.get(data.windowId);
+        return Boolean(
+            (foreignOwner !== undefined && foreignOwner !== thisPrimaryId) ||
+            (data.primaryScreenID && data.primaryScreenID !== thisPrimaryId &&
+                this._foreignPrimaryIds.has(data.primaryScreenID))
+        );
+    }
+
+    _onSecondaryBoundsChanged(data) {
+        const { rfb } = this._hooks.getState();
+        const hasRfb = Boolean(
+            rfb &&
+            rfb._rfbConnectionState !== 'disconnected' &&
+            rfb._rfbConnectionState !== 'disconnecting'
+        );
+        const thisPrimaryId = (rfb && rfb._display) ? rfb._display.screenID : null;
+        if (this._isOwnedByForeignPrimary(data, hasRfb, thisPrimaryId)) {
+            return;
+        }
+        const existing = this._probedSecondaries.get(data.windowId);
+        if (existing) {
+            existing.targetBounds = data.targetBounds;
+            existing.lastSeenAt = Date.now();
+        }
+        this._hooks.setTargetBounds(data.windowId, data.targetBounds, true);
+    }
+
     _onSecondaryAlive(data) {
         const { rfb, displayWindows, registeredWindows } = this._hooks.getState();
         const hasRfb = Boolean(
@@ -305,13 +358,7 @@ export class SecondaryPresenceTracker {
         );
         const thisPrimaryId = (rfb && rfb._display) ? rfb._display.screenID : null;
 
-        if (hasRfb && data.primaryScreenID && thisPrimaryId && data.primaryScreenID !== thisPrimaryId) {
-            return;
-        }
-        const foreignOwner = this._foreignSecondaryWindows.get(data.windowId);
-        if ((foreignOwner !== undefined && foreignOwner !== thisPrimaryId) ||
-            (data.primaryScreenID && data.primaryScreenID !== thisPrimaryId &&
-                this._foreignPrimaryIds.has(data.primaryScreenID))) {
+        if (this._isOwnedByForeignPrimary(data, hasRfb, thisPrimaryId)) {
             return;
         }
 

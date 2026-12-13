@@ -5,6 +5,7 @@ import { isTouchDevice, isSafari, hasScrollbarGutter, dragThreshold, supportsBin
 import { MouseButtonMapper, XVNC_BUTTONS } from "../core/mousebuttonmapper.js";
 import * as Log from '../core/util/logging.js';
 import {
+    captureClientWindowState,
     deriveConnectionID,
     normalizeAntiAliasing,
     normalizeBooleanSetting,
@@ -32,6 +33,11 @@ const UI = {
     _pendingPrimaryScreenID: null,
     _registrationConfirmed: false,
     _terminatingFromPrimary: false,
+    _primaryUnloadCloseTimer: null,
+    _boundsPollInterval: null,
+    _boundsResizeTimer: null,
+    _lastBoundsSig: '',
+    _onBoundsResizeHandler: null,
     draggingTab: false,
 
     _getConnectionID() {
@@ -83,11 +89,91 @@ const UI = {
         if (typeof window === 'undefined' || window.localStorage.getItem('autoPlacement') !== null) {
             return null;
         }
-        const rawLeft = typeof window.screenLeft === 'number' ? window.screenLeft : window.screenX;
-        const rawTop = typeof window.screenTop === 'number' ? window.screenTop : window.screenY;
-        const rawWidth = window.outerWidth || window.innerWidth || 0;
-        const rawHeight = window.outerHeight || window.innerHeight || 0;
-        return normalizeWaylandRect(rawLeft, rawTop, rawWidth, rawHeight, window.screen);
+        return captureClientWindowState(window, null, window.screen);
+    },
+
+    _cancelPrimaryUnloadClose() {
+        if (UI._primaryUnloadCloseTimer !== null) {
+            clearTimeout(UI._primaryUnloadCloseTimer);
+            UI._primaryUnloadCloseTimer = null;
+        }
+    },
+
+    _boundsSignature(bounds) {
+        if (!bounds) {
+            return '';
+        }
+        return `${bounds.left},${bounds.top},${bounds.width},${bounds.height},${bounds.innerWidth},${bounds.innerHeight}`;
+    },
+
+    _postSecondaryBoundsChanged() {
+        if (!UI.rfb || !UI.connected) {
+            return;
+        }
+        const bounds = UI._readWindowBounds();
+        if (!bounds) {
+            return;
+        }
+        const sig = UI._boundsSignature(bounds);
+        if (sig === UI._lastBoundsSig) {
+            return;
+        }
+        UI._lastBoundsSig = sig;
+        UI._initControlChannel();
+        if (!UI.controlChannel) {
+            return;
+        }
+        const windowId = UI._getWindowId();
+        if (!windowId) {
+            return;
+        }
+        try {
+            UI.controlChannel.postMessage({
+                eventType: 'secondary_bounds_changed',
+                windowId,
+                screenID: UI.screenID || (UI.screen && UI.screen.screenID) || null,
+                primaryScreenID: UI.lastPrimaryScreenID || UI._pendingPrimaryScreenID || null,
+                sessionScope: UI._getSessionScope(),
+                targetBounds: bounds,
+            });
+        } catch (e) { /* ignore closed channel */ }
+    },
+
+    _startBoundsTracking() {
+        UI._stopBoundsTracking();
+        if (typeof window === 'undefined') {
+            return;
+        }
+        UI._lastBoundsSig = UI._boundsSignature(UI._readWindowBounds());
+        UI._onBoundsResizeHandler = () => {
+            clearTimeout(UI._boundsResizeTimer);
+            UI._boundsResizeTimer = setTimeout(() => {
+                UI._boundsResizeTimer = null;
+                UI._postSecondaryBoundsChanged();
+            }, 250);
+        };
+        window.addEventListener('resize', UI._onBoundsResizeHandler);
+        UI._boundsPollInterval = setInterval(() => {
+            if (!UI.rfb || !UI.connected) {
+                UI._stopBoundsTracking();
+                return;
+            }
+            UI._postSecondaryBoundsChanged();
+        }, 2000);
+    },
+
+    _stopBoundsTracking() {
+        clearTimeout(UI._boundsResizeTimer);
+        UI._boundsResizeTimer = null;
+        if (UI._boundsPollInterval !== null) {
+            clearInterval(UI._boundsPollInterval);
+            UI._boundsPollInterval = null;
+        }
+        if (UI._onBoundsResizeHandler && typeof window !== 'undefined') {
+            window.removeEventListener('resize', UI._onBoundsResizeHandler);
+        }
+        UI._onBoundsResizeHandler = null;
+        UI._lastBoundsSig = '';
     },
 
     _initControlChannel() {
@@ -158,6 +244,8 @@ const UI = {
                 return;
             }
             didUnloadCleanup = true;
+            UI._cancelPrimaryUnloadClose();
+            UI._stopBoundsTracking();
             const windowId = UI._getWindowId();
 
             if (!UI._terminatingFromPrimary) {
@@ -330,30 +418,42 @@ const UI = {
                     rawTopStr !== null && rawTopStr.trim() !== '';
                 const hadTargetParams = hasAutoConnect ||
                     params.has('targetLeft') || params.has('targetTop') ||
-                    params.has('targetWidth') || params.has('targetHeight');
+                    params.has('targetWidth') || params.has('targetHeight') ||
+                    params.has('targetInnerWidth') || params.has('targetInnerHeight');
                 if (hasAutoConnect) {
                     params.delete('autoConnect');
                 }
                 if (params.has('targetLeft') || params.has('targetTop') ||
-                    params.has('targetWidth') || params.has('targetHeight')) {
+                    params.has('targetWidth') || params.has('targetHeight') ||
+                    params.has('targetInnerWidth') || params.has('targetInnerHeight')) {
                     const tLeft = Number(rawLeftStr);
                     const tTop = Number(rawTopStr);
                     const rawWStr = params.get('targetWidth');
                     const rawHStr = params.get('targetHeight');
+                    const rawIWStr = params.get('targetInnerWidth');
+                    const rawIHStr = params.get('targetInnerHeight');
                     const tWidth = (rawWStr !== null && rawWStr.trim() !== '') ? Number(rawWStr) : NaN;
                     const tHeight = (rawHStr !== null && rawHStr.trim() !== '') ? Number(rawHStr) : NaN;
+                    const tInnerW = (rawIWStr !== null && rawIWStr.trim() !== '') ? Number(rawIWStr) : NaN;
+                    const tInnerH = (rawIHStr !== null && rawIHStr.trim() !== '') ? Number(rawIHStr) : NaN;
                     params.delete('targetLeft');
                     params.delete('targetTop');
                     params.delete('targetWidth');
                     params.delete('targetHeight');
+                    params.delete('targetInnerWidth');
+                    params.delete('targetInnerHeight');
                     if (hasTargetCoords && Number.isFinite(tLeft) && Number.isFinite(tTop)) {
                         const clampedW = Number.isFinite(tWidth) && tWidth > 0 ? Math.min(8192, Math.max(320, Math.round(tWidth))) : 0;
                         const clampedH = Number.isFinite(tHeight) && tHeight > 0 ? Math.min(8192, Math.max(240, Math.round(tHeight))) : 0;
+                        const clampedIW = Number.isFinite(tInnerW) && tInnerW > 0 ? Math.min(8192, Math.max(100, Math.round(tInnerW))) : 0;
+                        const clampedIH = Number.isFinite(tInnerH) && tInnerH > 0 ? Math.min(8192, Math.max(100, Math.round(tInnerH))) : 0;
                         parsedTarget = {
                             left: Math.round(tLeft),
                             top: Math.round(tTop),
                             width: clampedW,
                             height: clampedH,
+                            innerWidth: clampedIW,
+                            innerHeight: clampedIH,
                             didMove: false
                         };
                         const rawCurL = (typeof window.screenLeft === 'number') ? window.screenLeft : window.screenX;
@@ -364,15 +464,27 @@ const UI = {
                         const curL = normCur ? normCur.left : rawCurL;
                         const curT = normCur ? normCur.top : rawCurT;
                         const needsMove = !Number.isFinite(curL) || !Number.isFinite(curT) ||
-                            Math.abs(curL - parsedTarget.left) > 80 || Math.abs(curT - parsedTarget.top) > 80;
+                            Math.abs(curL - parsedTarget.left) > 4 || Math.abs(curT - parsedTarget.top) > 4;
                         const needsResize = parsedTarget.width > 0 && parsedTarget.height > 0 &&
-                            (Math.abs(curW - parsedTarget.width) > 40 || Math.abs(curH - parsedTarget.height) > 40);
+                            (Math.abs(curW - parsedTarget.width) > 4 || Math.abs(curH - parsedTarget.height) > 4);
                         if (needsMove) {
                             window.moveTo(parsedTarget.left, parsedTarget.top);
                             parsedTarget.didMove = true;
                         }
                         if ((needsMove || needsResize) && parsedTarget.width > 0 && parsedTarget.height > 0) {
                             window.resizeTo(parsedTarget.width, parsedTarget.height);
+                        }
+                        if (parsedTarget.innerWidth > 0 && parsedTarget.innerHeight > 0 &&
+                            window.innerWidth > 0 && window.outerWidth >= window.innerWidth) {
+                            const chromeW = window.outerWidth - window.innerWidth;
+                            const chromeH = window.outerHeight - window.innerHeight;
+                            if (Math.abs(window.innerWidth - parsedTarget.innerWidth) > 2 ||
+                                Math.abs(window.innerHeight - parsedTarget.innerHeight) > 2) {
+                                window.resizeTo(
+                                    parsedTarget.innerWidth + chromeW,
+                                    parsedTarget.innerHeight + chromeH
+                                );
+                            }
                         }
                     }
                 }
@@ -529,12 +641,28 @@ const UI = {
                 break;
             case 'terminate':
                 if (UI._matchesPrimaryOrUnconfirmed(event.data.screenID)) {
+                    UI._cancelPrimaryUnloadClose();
                     UI._terminatingFromPrimary = true;
                     UI.updateVisualState('disconnected');
                     try { window.close(); } catch (e) { /* ignore restricted window close */ }
                 }
                 break;
+            case 'primary_unloading':
+                if (UI._matchesPrimaryOrUnconfirmed(event.data.primaryScreenID || event.data.screenID)) {
+                    UI._cancelPrimaryUnloadClose();
+                    UI._primaryUnloadCloseTimer = setTimeout(() => {
+                        UI._primaryUnloadCloseTimer = null;
+                        UI._terminatingFromPrimary = true;
+                        UI.updateVisualState('disconnected');
+                        try { window.close(); } catch (e) { /* ignore restricted window close */ }
+                    }, 500);
+                }
+                break;
+            case 'primary_active':
+                UI._cancelPrimaryUnloadClose();
+                break;
             case 'probe_secondaries':
+                UI._cancelPrimaryUnloadClose();
                 if (UI.autoReattach || UI.rfb || (UI._getWindowId() && window.localStorage.getItem('autoPlacement') === null)) {
                     UI._postSecondaryAlive();
                 }
@@ -548,6 +676,7 @@ const UI = {
                 }
                 break;
             case 'primaryconnected':
+                UI._cancelPrimaryUnloadClose();
                 if (UI.autoReattach || (UI._getWindowId() && window.localStorage.getItem('autoPlacement') === null)) {
                     const incomingPrimaryId = event.data.screenID || null;
                     if (UI.rfb) {
@@ -695,6 +824,7 @@ const UI = {
     },
 
     disconnect(notifyPrimary = true) {
+        UI._stopBoundsTracking();
         if (UI.rfb) {
             UI.rfb.disconnect(notifyPrimary);
             UI.rfb.removeEventListener("connect", UI.connectFinished);
@@ -709,6 +839,7 @@ const UI = {
     connectFinished(e) {
         UI.connected = true;
         UI.inhibitReconnect = false;
+        UI._startBoundsTracking();
 
         UI.showStatus("Secondary Screen Connected");
         UI.updateVisualState('connected');

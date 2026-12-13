@@ -353,3 +353,581 @@ export function normalizeResizeMode(value, fallback = 'remote') {
     }
     return (fallback === 'off' || fallback === 'scale' || fallback === 'remote') ? fallback : 'remote';
 }
+
+export function sanitizeSavedWindowBounds(raw) {
+    if (!raw || typeof raw !== 'object' ||
+        !Number.isFinite(raw.left) || !Number.isFinite(raw.top) ||
+        !Number.isFinite(raw.width) || raw.width <= 0 ||
+        !Number.isFinite(raw.height) || raw.height <= 0) {
+        return null;
+    }
+    const width = Math.min(8192, Math.max(320, Math.round(raw.width)));
+    const height = Math.min(8192, Math.max(240, Math.round(raw.height)));
+    const innerWidth = (Number.isFinite(raw.innerWidth) && raw.innerWidth > 0)
+        ? Math.min(width, Math.max(100, Math.round(raw.innerWidth)))
+        : width;
+    const innerHeight = (Number.isFinite(raw.innerHeight) && raw.innerHeight > 0)
+        ? Math.min(height, Math.max(100, Math.round(raw.innerHeight)))
+        : height;
+    const pixelRatio = (Number.isFinite(raw.pixelRatio) && raw.pixelRatio > 0)
+        ? Number(raw.pixelRatio)
+        : 1;
+    const screenWidth = (Number.isFinite(raw.screenWidth) && raw.screenWidth > 0)
+        ? Math.round(raw.screenWidth)
+        : 0;
+    const screenHeight = (Number.isFinite(raw.screenHeight) && raw.screenHeight > 0)
+        ? Math.round(raw.screenHeight)
+        : 0;
+    return {
+        left: Math.round(raw.left),
+        top: Math.round(raw.top),
+        width,
+        height,
+        innerWidth,
+        innerHeight,
+        pixelRatio,
+        isMaximized: Boolean(raw.isMaximized),
+        screenLabel: typeof raw.screenLabel === 'string' ? raw.screenLabel.trim() : '',
+        screenLeft: Number.isFinite(raw.screenLeft) ? Math.round(raw.screenLeft) : 0,
+        screenTop: Number.isFinite(raw.screenTop) ? Math.round(raw.screenTop) : 0,
+        screenWidth,
+        screenHeight,
+        relLeft: Number.isFinite(raw.relLeft) ? raw.relLeft : 0,
+        relTop: Number.isFinite(raw.relTop) ? raw.relTop : 0,
+        relWidth: (Number.isFinite(raw.relWidth) && raw.relWidth > 0) ? raw.relWidth : 1,
+        relHeight: (Number.isFinite(raw.relHeight) && raw.relHeight > 0) ? raw.relHeight : 1,
+    };
+}
+
+function getScreenWorkArea(scr) {
+    if (!scr || typeof scr !== 'object') {
+        return null;
+    }
+    const width = scr.availWidth || scr.width || 0;
+    const height = scr.availHeight || scr.height || 0;
+    if (width <= 0 || height <= 0) {
+        return null;
+    }
+    return {
+        left: scr.availLeft ?? scr.left ?? 0,
+        top: scr.availTop ?? scr.top ?? 0,
+        width,
+        height,
+        label: typeof scr.label === 'string' ? scr.label.trim() : '',
+        rawScreen: scr,
+    };
+}
+
+function rectContainsPoint(rect, cx, cy) {
+    return cx >= rect.left && cx <= rect.left + rect.width &&
+        cy >= rect.top && cy <= rect.top + rect.height;
+}
+
+function rectOverlapArea(a, b) {
+    const xOverlap = Math.max(0, Math.min(a.left + a.width, b.left + b.width) - Math.max(a.left, b.left));
+    const yOverlap = Math.max(0, Math.min(a.top + a.height, b.top + b.height) - Math.max(a.top, b.top));
+    return xOverlap * yOverlap;
+}
+
+export function captureClientWindowState(win, screenDetails = null, fallbackScreen = null) {
+    try {
+        if (!win || win.closed) {
+            return null;
+        }
+        const rawLeft = typeof win.screenLeft === 'number' ? win.screenLeft : win.screenX;
+        const rawTop = typeof win.screenTop === 'number' ? win.screenTop : win.screenY;
+        const outerW = win.outerWidth || win.innerWidth || 0;
+        const outerH = win.outerHeight || win.innerHeight || 0;
+        const innerW = win.innerWidth || outerW;
+        const innerH = win.innerHeight || outerH;
+        const dpr = (Number.isFinite(win.devicePixelRatio) && win.devicePixelRatio > 0)
+            ? win.devicePixelRatio
+            : 1;
+        let winScreen = null;
+        try {
+            winScreen = win.screen || null;
+        } catch (e) { /* ignore cross-origin window */ }
+        const waylandFallback = fallbackScreen ||
+            (screenDetails && screenDetails.currentScreen) ||
+            winScreen;
+        const norm = normalizeWaylandRect(rawLeft, rawTop, outerW, outerH, waylandFallback);
+        if (!norm) {
+            return null;
+        }
+
+        const rawCandidates = (screenDetails && Array.isArray(screenDetails.screens) && screenDetails.screens.length > 0)
+            ? screenDetails.screens
+            : (fallbackScreen ? [fallbackScreen] : (winScreen ? [winScreen] : []));
+        const candidates = rawCandidates.map(getScreenWorkArea).filter(Boolean);
+
+        let matched = null;
+        if (candidates.length > 0) {
+            const cx = norm.left + norm.width / 2;
+            const cy = norm.top + norm.height / 2;
+            matched = candidates.find(c => rectContainsPoint(c, cx, cy)) || null;
+            if (!matched) {
+                let bestArea = 0;
+                for (const c of candidates) {
+                    const area = rectOverlapArea(norm, c);
+                    if (area > bestArea) {
+                        bestArea = area;
+                        matched = c;
+                    }
+                }
+            }
+            if (!matched && screenDetails && screenDetails.currentScreen) {
+                matched = getScreenWorkArea(screenDetails.currentScreen);
+            }
+            if (!matched) {
+                matched = candidates[0];
+            }
+        }
+
+        const sLeft = matched ? matched.left : 0;
+        const sTop = matched ? matched.top : 0;
+        const sWidth = matched ? matched.width : 0;
+        const sHeight = matched ? matched.height : 0;
+        const screenLabel = matched ? matched.label : '';
+        const isMaximized = Boolean(
+            sWidth > 0 && sHeight > 0 &&
+            Math.abs(norm.left - sLeft) <= 24 &&
+            Math.abs(norm.top - sTop) <= 32 &&
+            norm.width >= sWidth - 24 &&
+            norm.height >= sHeight - 32
+        );
+        const relLeft = sWidth > 0 ? (norm.left - sLeft) / sWidth : 0;
+        const relTop = sHeight > 0 ? (norm.top - sTop) / sHeight : 0;
+        const relWidth = sWidth > 0 ? norm.width / sWidth : 1;
+        const relHeight = sHeight > 0 ? norm.height / sHeight : 1;
+
+        return sanitizeSavedWindowBounds({
+            left: norm.left,
+            top: norm.top,
+            width: norm.width,
+            height: norm.height,
+            innerWidth: innerW,
+            innerHeight: innerH,
+            pixelRatio: dpr,
+            isMaximized,
+            screenLabel,
+            screenLeft: sLeft,
+            screenTop: sTop,
+            screenWidth: sWidth,
+            screenHeight: sHeight,
+            relLeft,
+            relTop,
+            relWidth,
+            relHeight,
+        });
+    } catch (e) {
+        return null;
+    }
+}
+
+export function matchPhysicalScreen(savedBounds, screenDetails = null, fallbackScreen = null, occupiedRects = []) {
+    const clean = sanitizeSavedWindowBounds(savedBounds);
+    if (!clean) {
+        return null;
+    }
+    const rawScreens = (screenDetails && Array.isArray(screenDetails.screens) && screenDetails.screens.length > 0)
+        ? screenDetails.screens
+        : (fallbackScreen ? [fallbackScreen] : []);
+    const occ = Array.isArray(occupiedRects) ? occupiedRects : [];
+    const screens = rawScreens
+        .map(getScreenWorkArea)
+        .filter(Boolean)
+        .map(scr => ({
+            ...scr,
+            isOccupied: occ.some(r => r && Number.isFinite(r.left) && Number.isFinite(r.top) &&
+                r.width > 0 && r.height > 0 &&
+                rectContainsPoint(scr, r.left + r.width / 2, r.top + r.height / 2)),
+        }));
+    if (screens.length === 0) {
+        return null;
+    }
+
+    const manhattan = scr => Math.abs(scr.left - clean.screenLeft) + Math.abs(scr.top - clean.screenTop);
+    const pickBest = (list) => {
+        if (list.length === 0) {
+            return null;
+        }
+        const sorted = list.slice().sort((a, b) => {
+            if (a.isOccupied !== b.isOccupied) {
+                return a.isOccupied ? 1 : -1;
+            }
+            return manhattan(a) - manhattan(b);
+        });
+        return sorted[0];
+    };
+
+    if (clean.screenLabel) {
+        const labelMatches = screens.filter(s => s.label === clean.screenLabel);
+        const bestLabel = pickBest(labelMatches);
+        if (bestLabel) {
+            return bestLabel;
+        }
+    }
+
+    if (clean.screenWidth > 0 && clean.screenHeight > 0) {
+        const geomMatches = screens.filter(s =>
+            Math.abs(s.left - clean.screenLeft) <= 24 &&
+            Math.abs(s.top - clean.screenTop) <= 24 &&
+            Math.abs(s.width - clean.screenWidth) <= 24 &&
+            Math.abs(s.height - clean.screenHeight) <= 24
+        );
+        const bestGeom = pickBest(geomMatches);
+        if (bestGeom) {
+            return bestGeom;
+        }
+    }
+
+    const cx = clean.left + clean.width / 2;
+    const cy = clean.top + clean.height / 2;
+    const centerMatches = screens.filter(s => rectContainsPoint(s, cx, cy));
+    const bestCenter = pickBest(centerMatches);
+    if (bestCenter) {
+        return bestCenter;
+    }
+
+    let bestOverlap = null;
+    let bestArea = 0;
+    for (const s of screens) {
+        const area = rectOverlapArea(clean, s);
+        if (area > bestArea || (area > 0 && area === bestArea && !s.isOccupied && bestOverlap && bestOverlap.isOccupied)) {
+            bestArea = area;
+            bestOverlap = s;
+        }
+    }
+    return bestOverlap;
+}
+
+export function resolveRestoredWindowBounds(savedBounds, screenDetails = null, fallbackScreen = null, occupiedRects = [], options = {}) {
+    const clean = sanitizeSavedWindowBounds(savedBounds);
+    if (!clean) {
+        return null;
+    }
+    const { isSecondary = false, isExtended = undefined } = options;
+    const chromeW = Math.max(0, clean.width - clean.innerWidth);
+    const chromeH = Math.max(0, clean.height - clean.innerHeight);
+    const hasDetailedScreens = Boolean(
+        screenDetails && Array.isArray(screenDetails.screens) && screenDetails.screens.length > 0
+    );
+    const occ = Array.isArray(occupiedRects) ? occupiedRects : [];
+    const matched = matchPhysicalScreen(
+        clean,
+        screenDetails,
+        hasDetailedScreens ? null : fallbackScreen,
+        isSecondary ? occ : []
+    );
+
+    if (hasDetailedScreens && !matched) {
+        return null;
+    }
+    if (!hasDetailedScreens && !isSecondary && isExtended === false && fallbackScreen) {
+        const fbArea = getScreenWorkArea(fallbackScreen);
+        if (fbArea) {
+            const cx = clean.left + clean.width / 2;
+            const cy = clean.top + clean.height / 2;
+            if (!rectContainsPoint(fbArea, cx, cy)) {
+                return null;
+            }
+        }
+    }
+
+    let left = clean.left;
+    let top = clean.top;
+    let width = clean.width;
+    let height = clean.height;
+    let innerWidth = clean.innerWidth;
+    let innerHeight = clean.innerHeight;
+
+    if (matched && clean.isMaximized) {
+        left = matched.left;
+        top = matched.top;
+        width = Math.max(320, matched.width);
+        height = Math.max(240, matched.height);
+        innerWidth = Math.max(100, width - chromeW);
+        innerHeight = Math.max(100, height - chromeH);
+    } else if (matched && hasDetailedScreens && clean.screenWidth > 0 && clean.screenHeight > 0 &&
+        (Math.abs(matched.left - clean.screenLeft) > 8 ||
+         Math.abs(matched.top - clean.screenTop) > 8 ||
+         Math.abs(matched.width - clean.screenWidth) > 16 ||
+         Math.abs(matched.height - clean.screenHeight) > 16)) {
+        width = Math.min(matched.width, Math.max(320, Math.round(clean.relWidth * matched.width)));
+        height = Math.min(matched.height, Math.max(240, Math.round(clean.relHeight * matched.height)));
+        left = Math.min(
+            matched.left + matched.width - width,
+            Math.max(matched.left, matched.left + Math.round(clean.relLeft * matched.width))
+        );
+        top = Math.min(
+            matched.top + matched.height - height,
+            Math.max(matched.top, matched.top + Math.round(clean.relTop * matched.height))
+        );
+        innerWidth = Math.max(100, width - chromeW);
+        innerHeight = Math.max(100, height - chromeH);
+    }
+
+    if (isSecondary) {
+        const cx = left + width / 2;
+        const cy = top + height / 2;
+        for (const r of occ) {
+            if (r && Number.isFinite(r.left) && Number.isFinite(r.top) &&
+                r.width > 0 && r.height > 0 && rectContainsPoint(r, cx, cy)) {
+                return null;
+            }
+        }
+        if (hasDetailedScreens) {
+            const onAnyScreen = screenDetails.screens.some((scr) => {
+                const area = getScreenWorkArea(scr);
+                return area ? rectContainsPoint(area, cx, cy) : false;
+            });
+            if (!onAnyScreen) {
+                return null;
+            }
+        }
+    }
+
+    return sanitizeSavedWindowBounds({
+        ...clean,
+        left,
+        top,
+        width,
+        height,
+        innerWidth,
+        innerHeight,
+    });
+}
+
+function projectCrossAxis(sMStart, sMLen, sPStart, sPLen, cPStart, cPLen, cMLen) {
+    let raw;
+    if (Math.abs(sMStart - sPStart) <= 2) {
+        raw = cPStart;
+    } else if (Math.abs((sMStart + sMLen) - (sPStart + sPLen)) <= 2) {
+        raw = cPStart + cPLen - cMLen;
+    } else if (Math.abs((sMStart + sMLen / 2) - (sPStart + sPLen / 2)) <= 2) {
+        raw = cPStart + Math.round((cPLen - cMLen) / 2);
+    } else {
+        raw = cPStart + Math.round(((sMStart - sPStart) / Math.max(1, sPLen)) * cPLen);
+    }
+    const minOverlap = Math.min(1, cPLen, cMLen);
+    const minVal = cPStart - cMLen + minOverlap;
+    const maxVal = cPStart + cPLen - minOverlap;
+    return Math.round(Math.max(minVal, Math.min(maxVal, raw)));
+}
+
+export function reconstructSavedDesktopLayout(savedLayoutMap, items) {
+    if (!savedLayoutMap || !Array.isArray(items) || items.length === 0) {
+        return { matchedCount: 0, allMatched: false };
+    }
+    const getSaved = (key) => {
+        if (savedLayoutMap instanceof Map) {
+            return savedLayoutMap.get(key) || null;
+        }
+        if (Object.prototype.hasOwnProperty.call(savedLayoutMap, key)) {
+            return savedLayoutMap[key] || null;
+        }
+        return null;
+    };
+
+    const matched = [];
+    const unmatched = [];
+    for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (!item || !item.screen) {
+            continue;
+        }
+        const saved = item.windowKey ? getSaved(item.windowKey) : null;
+        if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
+            matched.push({ screen: item.screen, saved });
+        } else {
+            unmatched.push(item.screen);
+        }
+    }
+
+    if (matched.length === 0) {
+        return { matchedCount: 0, allMatched: false };
+    }
+
+    const hasAllDimensions = matched.every(m =>
+        Number.isFinite(m.saved.serverWidth) && m.saved.serverWidth > 0 &&
+        Number.isFinite(m.saved.serverHeight) && m.saved.serverHeight > 0
+    );
+    const allSameDimensions = hasAllDimensions && matched.every(m =>
+        m.screen.serverWidth === m.saved.serverWidth &&
+        m.screen.serverHeight === m.saved.serverHeight
+    );
+
+    if (!hasAllDimensions || allSameDimensions) {
+        let minX = Number.MAX_SAFE_INTEGER;
+        let minY = Number.MAX_SAFE_INTEGER;
+        for (const { saved } of matched) {
+            minX = Math.min(minX, saved.x);
+            minY = Math.min(minY, saved.y);
+        }
+        const rects = [];
+        for (const { screen, saved } of matched) {
+            screen.x = Math.round(saved.x - minX);
+            screen.y = Math.round(saved.y - minY);
+            rects.push({
+                screen,
+                x: screen.x,
+                y: screen.y,
+                w: screen.serverWidth,
+                h: screen.serverHeight,
+            });
+        }
+        let hasOverlap = false;
+        for (let i = 0; i < rects.length && !hasOverlap; i++) {
+            for (let j = i + 1; j < rects.length; j++) {
+                if (rectsOverlap(rects[i], rects[j])) {
+                    hasOverlap = true;
+                    break;
+                }
+            }
+        }
+        if (hasOverlap) {
+            compactMonitorRects(rects);
+            let cMinX = Number.MAX_SAFE_INTEGER;
+            let cMinY = Number.MAX_SAFE_INTEGER;
+            for (const r of rects) {
+                r.screen.x = Math.round(r.x);
+                r.screen.y = Math.round(r.y);
+                cMinX = Math.min(cMinX, r.screen.x);
+                cMinY = Math.min(cMinY, r.screen.y);
+            }
+            if (cMinX !== 0 || cMinY !== 0) {
+                for (const r of rects) {
+                    r.screen.x -= cMinX;
+                    r.screen.y -= cMinY;
+                }
+            }
+        }
+    } else {
+        const placed = [{
+            screen: matched[0].screen,
+            saved: matched[0].saved,
+            x: 0,
+            y: 0,
+            w: matched[0].screen.serverWidth,
+            h: matched[0].screen.serverHeight,
+        }];
+        const remaining = matched.slice(1);
+
+        while (remaining.length > 0) {
+            let bestChoice = null;
+            for (let idx = 0; idx < remaining.length; idx++) {
+                const candidate = remaining[idx];
+                const sM = candidate.saved;
+                const cW = candidate.screen.serverWidth;
+                const cH = candidate.screen.serverHeight;
+                for (const anchor of placed) {
+                    const sP = anchor.saved;
+                    const ySep = Math.max(0, sP.y - (sM.y + sM.serverHeight), sM.y - (sP.y + sP.serverHeight));
+                    const xSep = Math.max(0, sP.x - (sM.x + sM.serverWidth), sM.x - (sP.x + sP.serverWidth));
+
+                    const sides = [];
+                    if (sM.x + sM.serverWidth <= sP.x + 2) {
+                        const gap = Math.max(0, sP.x - (sM.x + sM.serverWidth));
+                        sides.push({ side: 'left', gap, crossSep: ySep });
+                    }
+                    if (sM.x >= sP.x + sP.serverWidth - 2) {
+                        const gap = Math.max(0, sM.x - (sP.x + sP.serverWidth));
+                        sides.push({ side: 'right', gap, crossSep: ySep });
+                    }
+                    if (sM.y + sM.serverHeight <= sP.y + 2) {
+                        const gap = Math.max(0, sP.y - (sM.y + sM.serverHeight));
+                        sides.push({ side: 'above', gap, crossSep: xSep });
+                    }
+                    if (sM.y >= sP.y + sP.serverHeight - 2) {
+                        const gap = Math.max(0, sM.y - (sP.y + sP.serverHeight));
+                        sides.push({ side: 'below', gap, crossSep: xSep });
+                    }
+                    if (sides.length === 0) {
+                        const dxCenter = (sM.x + sM.serverWidth / 2) - (sP.x + sP.serverWidth / 2);
+                        const dyCenter = (sM.y + sM.serverHeight / 2) - (sP.y + sP.serverHeight / 2);
+                        if (Math.abs(dxCenter) >= Math.abs(dyCenter)) {
+                            sides.push({ side: dxCenter < 0 ? 'left' : 'right', gap: 1, crossSep: ySep });
+                        } else {
+                            sides.push({ side: dyCenter < 0 ? 'above' : 'below', gap: 1, crossSep: xSep });
+                        }
+                    }
+
+                    for (const s of sides) {
+                        const score = s.crossSep * 10000 + s.gap;
+                        if (!bestChoice || score < bestChoice.score) {
+                            bestChoice = { idx, anchor, side: s.side, score, cW, cH };
+                        }
+                    }
+                }
+            }
+
+            const chosen = remaining.splice(bestChoice.idx, 1)[0];
+            const sM = chosen.saved;
+            const sP = bestChoice.anchor.saved;
+            const cP = bestChoice.anchor;
+            let newX;
+            let newY;
+            if (bestChoice.side === 'left') {
+                newX = cP.x - bestChoice.cW;
+                newY = projectCrossAxis(sM.y, sM.serverHeight, sP.y, sP.serverHeight, cP.y, cP.h, bestChoice.cH);
+            } else if (bestChoice.side === 'right') {
+                newX = cP.x + cP.w;
+                newY = projectCrossAxis(sM.y, sM.serverHeight, sP.y, sP.serverHeight, cP.y, cP.h, bestChoice.cH);
+            } else if (bestChoice.side === 'above') {
+                newY = cP.y - bestChoice.cH;
+                newX = projectCrossAxis(sM.x, sM.serverWidth, sP.x, sP.serverWidth, cP.x, cP.w, bestChoice.cW);
+            } else {
+                newY = cP.y + cP.h;
+                newX = projectCrossAxis(sM.x, sM.serverWidth, sP.x, sP.serverWidth, cP.x, cP.w, bestChoice.cW);
+            }
+            placed.push({
+                screen: chosen.screen,
+                saved: sM,
+                x: newX,
+                y: newY,
+                w: bestChoice.cW,
+                h: bestChoice.cH,
+            });
+        }
+
+        let hasOverlap = false;
+        for (let i = 0; i < placed.length && !hasOverlap; i++) {
+            for (let j = i + 1; j < placed.length; j++) {
+                if (rectsOverlap(placed[i], placed[j])) {
+                    hasOverlap = true;
+                    break;
+                }
+            }
+        }
+        if (hasOverlap) {
+            compactMonitorRects(placed);
+        }
+
+        let minX = Number.MAX_SAFE_INTEGER;
+        let minY = Number.MAX_SAFE_INTEGER;
+        for (const p of placed) {
+            p.screen.x = Math.round(p.x);
+            p.screen.y = Math.round(p.y);
+            minX = Math.min(minX, p.screen.x);
+            minY = Math.min(minY, p.screen.y);
+        }
+        if (minX !== 0 || minY !== 0) {
+            for (const p of placed) {
+                p.screen.x -= minX;
+                p.screen.y -= minY;
+            }
+        }
+    }
+
+    let maxRight = 0;
+    for (const { screen } of matched) {
+        maxRight = Math.max(maxRight, screen.x + screen.serverWidth);
+    }
+    for (const screen of unmatched) {
+        screen.x = maxRight;
+        screen.y = 0;
+        maxRight += screen.serverWidth;
+    }
+
+    return { matchedCount: matched.length, allMatched: unmatched.length === 0 };
+}

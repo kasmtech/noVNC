@@ -43,6 +43,7 @@ import RFB from "../core/rfb.js";
 import { MouseButtonMapper, XVNC_BUTTONS } from "../core/mousebuttonmapper.js";
 import * as WebUtil from "./webutil.js";
 import * as WebAuth from "./webauth.js";
+import ConnectionQueryDialog from "./connection-query.js";
 import { uuidv4 } from '../core/util/strings.js';
 import BasicChart from '../core/chart.js';
 import {
@@ -2179,6 +2180,8 @@ const UI = {
         UI.rfb.addEventListener("screenregistered", UI.screenRegistered);
         UI.rfb.addEventListener("sharedSessionUserJoin", UI.sharedSessionUserJoin);
         UI.rfb.addEventListener("sharedSessionUserLeft", UI.sharedSessionUserLeft);
+        UI.rfb.addEventListener("connectionquery", UI.connectionQueryShow);
+        UI.rfb.addEventListener("connectionqueryclosed", UI.connectionQueryClosed);
         UI.rfb.addEventListener("imagemode", UI.switchToImageMode);
         UI.rfb.addEventListener("textinputfocus", UI.onTextInputFocus);
         UI.rfb.addEventListener("videocodecschange", (e) => {
@@ -2483,6 +2486,7 @@ const UI = {
 
     disconnectFinished(e) {
         const wasConnected = UI.connected;
+        UI.connectionQueryClosed();
 
         // This variable is ideally set when disconnection starts, but
         // when the disconnection isn't clean or if it is initiated by
@@ -4146,6 +4150,22 @@ const UI = {
     sharedSessionUserLeft(e) {
         Log.Info('shared session user left: ' + e.detail)
         UI.sendMessage('sharedSessionUserLeft', e.detail)
+    },
+
+    // Another connection waits for this session's users to approve it.
+    connectionQueryShow(e) {
+        if (!UI.connectionQueryDialog) {
+            UI.connectionQueryDialog = new ConnectionQueryDialog(document.body,
+                (id, accept) => { if (UI.rfb) { UI.rfb.answerConnectionQuery(id, accept); } },
+                { translate: _ });
+        }
+        UI.connectionQueryDialog.show(e.detail);
+    },
+
+    connectionQueryClosed(e) {
+        if (UI.connectionQueryDialog) {
+            UI.connectionQueryDialog.close(e && e.detail ? e.detail.id : undefined);
+        }
     },
 
     //Helper to add options to dropdown.

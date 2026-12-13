@@ -53,6 +53,7 @@ import TightDecoder from "./decoders/tight.js";
 import TightPNGDecoder from "./decoders/tightpng.js";
 import UDPDecoder from "./decoders/udp.js";
 import {FPS, UI_SETTING_PROFILE_OPTIONS} from '../app/constants.js';
+import { readConnectionQuery, writeConnectionQueryReply } from './connectionquery.js';
 
 // How many seconds to wait for a disconnect to finish
 const DISCONNECT_TIMEOUT = 3;
@@ -1138,6 +1139,14 @@ export default class RFB extends EventTargetMixin {
         } else {
             this._proxyRFBMessage('keepAlive', []);
         }
+    }
+
+    // Answers the server's "connectionquery" event: accept or reject the
+    // connection waiting for approval. Only the primary display talks to
+    // the server; the prompt is shown there.
+    answerConnectionQuery(id, accept) {
+        if (this._rfbConnectionState !== 'connected' || !this._isPrimaryDisplay) { return; }
+        writeConnectionQueryReply(this._sock, id, !!accept);
     }
 
     focus(options = {}) {
@@ -3516,6 +3525,7 @@ export default class RFB extends EventTargetMixin {
         encs.push(encodings.pseudoEncodingExtendedClipboard);
         encs.push(encodings.pseudoEncodingKasmDisconnectNotify);
         encs.push(encodings.pseudoEncodingDirectMouse);
+        encs.push(encodings.pseudoEncodingConnectionQuery);
         if (isTouchDevice)
             encs.push(encodings.pseudoEncodingTouch);
         if (this._hasWebp())
@@ -3991,6 +4001,28 @@ export default class RFB extends EventTargetMixin {
         return true;
     }
 
+    // A connection waits for approval ("connectionquery"), or a prompt
+    // was decided or withdrawn ("connectionqueryclosed").
+    _handleConnectionQuery() {
+        let msg;
+        try {
+            msg = readConnectionQuery(this._sock);
+        } catch (e) {
+            this._fail("Invalid connection query message: " + e.message);
+            return true;
+        }
+        if (!msg) {
+            return false;
+        }
+        if (msg.kind === 'request') {
+            Log.Info("Connection from " + msg.address + " (" + msg.user + ") waits for approval");
+            this.dispatchEvent(new CustomEvent("connectionquery", { detail: msg }));
+        } else {
+            this.dispatchEvent(new CustomEvent("connectionqueryclosed", { detail: msg }));
+        }
+        return true;
+    }
+
     _handleLatencyMeasurementResponse() {
         if (this._sock.rQwait("LatencyMeasurement", 7, 1))
             return false;
@@ -4153,6 +4185,9 @@ export default class RFB extends EventTargetMixin {
 
             case messages.msgTypeUserRemovedFromSession: // KASM user left a shared session
                 return this._handleUserLeft();
+
+            case messages.msgTypeConnectionQuery: // KASM approve a new connection
+                return this._handleConnectionQuery();
 
             default:
                 this._fail("Unexpected server message (type " + msgType + ")");

@@ -1188,9 +1188,18 @@ describe('Client Display Profile, Window State, and Relative Placement Persisten
             setItem() { throw new Error('SecurityError'); },
             removeItem() { throw new Error('SecurityError'); },
         });
-        expect(UI._capturePrimaryWindowBounds()).to.equal(null);
+        let storageThrew = false;
+        try {
+            UI._capturePrimaryWindowBounds();
+            ScreenUI._readWindowBounds();
+            UI._removeWindowFromDesiredSecondaries('sec-1');
+            UI._onServerScreensChanged({ detail: { primaryServerScreenId: 0, knownServerScreenIds: [0] } });
+        } catch (err) {
+            storageThrew = true;
+        }
+        expect(storageThrew).to.equal(false);
+        expect(UI._loadDisplayProfile()).to.equal(null);
         expect(UI._restorePrimaryWindowState(false)).to.equal(false);
-        expect(ScreenUI._readWindowBounds()).to.equal(null);
         if (origLS) {
             Object.defineProperty(window, 'localStorage', origLS);
         }

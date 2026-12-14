@@ -119,12 +119,18 @@ export async function fetchAuthInfo(fetchFn = window.fetch.bind(window)) {
     try {
         const response = await fetchFn('api/auth/info', {cache: 'no-store', credentials: 'same-origin'});
         if (!response.ok) {
-            return {method: 'basic', login: false};
+            return {method: 'basic', login: false, desktopLogout: false, desktopOs: ''};
         }
         const info = await response.json();
-        return {method: info.method === 'jwt' ? 'jwt' : 'basic', login: info.login === true};
+        return {
+            method: info.method === 'jwt' ? 'jwt' : 'basic',
+            login: info.login === true,
+            // Log out can also sign the user out of their desktop session.
+            desktopLogout: info.desktop_logout === true,
+            desktopOs: typeof info.desktop_os === 'string' ? info.desktop_os : '',
+        };
     } catch (e) {
-        return {method: 'basic', login: false};
+        return {method: 'basic', login: false, desktopLogout: false, desktopOs: ''};
     }
 }
 
@@ -211,33 +217,33 @@ export async function forgetCredentials(method, {
     return true;
 }
 
-// Ends the web login: forgets the token kept in this tab, tells the server
-// (POST api/auth/logout), which refuses the token from then on (or, for
-// Basic, closes the user's connections), and for Basic replaces the
-// browser's credentials. Never rejects: even if the server cannot be
-// reached, nothing here signs back in. Resolves to true when the server
-// confirmed the logout.
-export async function logout(method, token, {
-    fetchFn = window.fetch.bind(window),
-    xhrFactory = () => new XMLHttpRequest(),
-    storage = window.sessionStorage,
-} = {}) {
+// Posts api/auth/logout and replaces Basic credentials (see logout()).
+// Resolves to {confirmed, answer}: whether the server confirmed, and its
+// JSON answer (or null).
+async function endLogin(method, token, desktop, fetchFn, xhrFactory, storage) {
     clearToken(storage);
     const headers = {'Content-Type': 'application/json'};
     if (method === 'jwt' && token) {
         headers.Authorization = 'Bearer ' + token;
     }
-    let confirmed = false;
+    let confirmed = false, answer = null;
     if (method !== 'jwt' || token) {
         try {
             const response = await fetchFn('api/auth/logout', {
                 method: 'POST',
                 headers,
-                body: '{}',
+                body: desktop ? '{"desktop": true}' : '{}',
                 cache: 'no-store',
                 credentials: 'same-origin',
             });
             confirmed = response.ok;
+            if (confirmed && desktop) {
+                try {
+                    answer = await response.json();
+                } catch (e) {
+                    answer = null;
+                }
+            }
         } catch (e) {
             // Unreachable: the token is gone from this tab all the same.
         }
@@ -245,5 +251,38 @@ export async function logout(method, token, {
     if (method === 'basic') {
         await replaceBasicCredentials(xhrFactory);
     }
-    return confirmed;
+    return {confirmed, answer};
+}
+
+// Ends the web login (Disconnect): forgets the token kept in this tab,
+// tells the server (POST api/auth/logout), which refuses the token from
+// then on (or, for Basic, closes the user's connections), and for Basic
+// replaces the browser's credentials. The desktop session keeps running.
+// Never rejects: even if the server cannot be reached, nothing here signs
+// back in. Resolves to true when the server confirmed the logout.
+export async function logout(method, token, {
+    fetchFn = window.fetch.bind(window),
+    xhrFactory = () => new XMLHttpRequest(),
+    storage = window.sessionStorage,
+} = {}) {
+    return (await endLogin(method, token, false, fetchFn, xhrFactory, storage)).confirmed;
+}
+
+// Log out: as logout(), and asks the server to sign the user out of their
+// desktop session too (the server offers it as desktop_logout in
+// api/auth/info). Resolves to {confirmed, desktopLoggedOut, desktopError}:
+// whether the server ended the web login, whether it signed the desktop
+// out, and if not, its reason. Never rejects.
+export async function logoutDesktop(method, token, {
+    fetchFn = window.fetch.bind(window),
+    xhrFactory = () => new XMLHttpRequest(),
+    storage = window.sessionStorage,
+} = {}) {
+    const {confirmed, answer} = await endLogin(method, token, true, fetchFn, xhrFactory, storage);
+    const desktopLoggedOut = !!(answer && answer.desktop_logged_out === true);
+    let desktopError = '';
+    if (!desktopLoggedOut) {
+        desktopError = answer && typeof answer.desktop_error === 'string' ? answer.desktop_error : '';
+    }
+    return {confirmed, desktopLoggedOut, desktopError};
 }

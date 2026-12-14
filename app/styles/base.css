@@ -336,6 +336,14 @@ select:active {
 #noVNC_connection_query_dlg.noVNC_open {
   visibility: visible;
 }
+/* Confirm Log out (logout-confirm.js); its box uses the classes above */
+#noVNC_logout_confirm_dlg {
+  z-index: 1002;
+  visibility: hidden;
+}
+#noVNC_logout_confirm_dlg.noVNC_open {
+  visibility: visible;
+}
 .noVNC_connection_query {
   display: flex;
   flex-direction: column;

@@ -44,6 +44,7 @@ import { MouseButtonMapper, XVNC_BUTTONS } from "../core/mousebuttonmapper.js";
 import * as WebUtil from "./webutil.js";
 import * as WebAuth from "./webauth.js";
 import ConnectionQueryDialog from "./connection-query.js";
+import LogoutConfirmDialog from "./logout-confirm.js";
 import { shouldAutoReconnect } from "./reconnect.js";
 import { uuidv4 } from '../core/util/strings.js';
 import BasicChart from '../core/chart.js';
@@ -94,9 +95,11 @@ const UI = {
     reconnectPassword: null,
     // Server authentication (see webauth.js): method 'basic' or 'jwt',
     // whether the server has a login endpoint, and the current token.
-    webAuth: { method: 'basic', login: false, token: null },
-    // Set by Log out until the user signs in again (see UI.logout).
+    webAuth: { method: 'basic', login: false, token: null, desktopLogout: false, desktopOs: '' },
+    // Set by Disconnect or Log out until the user signs in again (see
+    // UI.logout), with what showLoggedOut() says meanwhile.
     loggedOut: false,
+    loggedOutMessage: null,
     reconnectAttempts: 0,
     suppressDisconnectRx: false,
     kasmSessionLastActiveAt: null,
@@ -564,6 +567,7 @@ const UI = {
 
     addConnectionControlHandlers() {
         UI.addClickHandle('noVNC_disconnect_button', UI.logout);
+        UI.addClickHandle('noVNC_logout_button', UI.confirmDesktopLogout);
 
         var connect_btn_el = document.getElementById("noVNC_connect_button_2");
         if (typeof(connect_btn_el) != 'undefined' && connect_btn_el != null)
@@ -1982,6 +1986,13 @@ const UI = {
         const info = await WebAuth.fetchAuthInfo();
         UI.webAuth.method = info.method;
         UI.webAuth.login = info.login;
+        UI.webAuth.desktopLogout = info.desktopLogout;
+        UI.webAuth.desktopOs = info.desktopOs;
+        // Log out (signs out of the desktop too) only where the server can.
+        const logoutDiv = document.getElementById('noVNC_logout_button_div');
+        if (logoutDiv) {
+            logoutDiv.classList.toggle('noVNC_hidden', !info.desktopLogout);
+        }
         if (info.method !== 'jwt') {
             return;
         }
@@ -2316,14 +2327,17 @@ const UI = {
         UI.hideControlInput('noVNC_displays_button');
     },
 
-    // Log out: ends the web login, not just this connection. The token kept
-    // in this tab is dropped and refused by the server from now on (it also
-    // closes every connection opened with it); with Basic auth the server
-    // closes the user's connections and the browser's saved credentials are
-    // replaced (webauth.js). A page reload then asks for credentials again.
+    // Disconnect: ends the web login, not just this connection. The token
+    // kept in this tab is dropped and refused by the server from now on (it
+    // also closes every connection opened with it); with Basic auth the
+    // server closes the user's connections and the browser's saved
+    // credentials are replaced (webauth.js). A page reload then asks for
+    // credentials again. The desktop session keeps running (see Log out,
+    // UI.desktopLogout).
     async logout() {
         const token = UI.webAuth.token;
         UI.loggedOut = true;
+        UI.loggedOutMessage = null;
         UI.webAuth.token = null;
         // Disconnect first, so the server closing the connection is not
         // taken for a dropped one and reconnected.
@@ -2334,16 +2348,54 @@ const UI = {
         UI.showLoggedOut();
     },
 
-    // What the page shows after Log out, until the user signs in again.
+    // Log out: asks first, since it also signs the user out of their
+    // desktop session on the server (only offered when the server can).
+    confirmDesktopLogout() {
+        if (!UI.logoutConfirmDialog) {
+            UI.logoutConfirmDialog = new LogoutConfirmDialog(document.body, UI.desktopLogout,
+                                                             { translate: _ });
+        }
+        UI.closeControlbar();
+        UI.logoutConfirmDialog.show(UI.webAuth.desktopOs);
+    },
+
+    // Ends the web login like Disconnect (UI.logout), and asks the server
+    // to sign the user out of their desktop session.
+    async desktopLogout() {
+        const token = UI.webAuth.token;
+        UI.loggedOut = true;
+        UI.loggedOutMessage = { text: _("Logging out of the desktop session..."), level: 'normal' };
+        UI.webAuth.token = null;
+        if (UI.rfb) {
+            UI.disconnect();
+        }
+        const result = await WebAuth.logoutDesktop(UI.webAuth.method, token);
+        if (result.desktopLoggedOut) {
+            UI.loggedOutMessage = { text: _("You have logged out of the desktop session."), level: 'normal' };
+        } else {
+            let text = _("You have disconnected, but the desktop session could not be signed out.");
+            if (result.desktopError) {
+                text += " (" + result.desktopError + ")";
+            }
+            UI.loggedOutMessage = { text, level: 'warn' };
+        }
+        UI.showLoggedOut();
+    },
+
+    // What the page shows after Disconnect or Log out, until the user
+    // signs in again.
     showLoggedOut() {
         const forever = 0x7fffffff;    // setTimeout's longest delay
+        const msg = UI.loggedOutMessage ? UI.loggedOutMessage.text
+            : _("You have disconnected and your credentials were cleared.");
+        const level = UI.loggedOutMessage ? UI.loggedOutMessage.level : 'normal';
         if (UI.webAuth.method === 'jwt' && UI.webAuth.login) {
-            UI.showLogin(_("You have logged out."));
+            UI.showLogin(msg);
         } else if (UI.webAuth.method === 'jwt') {
-            UI.showStatus(_("You have logged out. Open the session again from where you started it."),
-                          'normal', forever);
+            UI.showStatus(msg + " " + _("Open the session again from where you started it."),
+                          level, forever);
         } else {
-            UI.showStatus(_("You have logged out."), 'normal', forever);
+            UI.showStatus(msg, level, forever);
         }
     },
 

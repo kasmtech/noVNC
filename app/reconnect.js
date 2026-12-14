@@ -4,6 +4,11 @@
  * Licensed under MPL 2.0 (see LICENSE.txt)
  */
 
+// WebSocket close code the server sends when a logout ended this
+// connection's login (KASM_WS_CLOSE_LOGGED_OUT in websocket.h): Log out in
+// another browser of the same user, or this login's token was revoked.
+export const CLOSE_LOGGED_OUT = 4001;
+
 // Whether the client should reconnect by itself after a disconnect.
 //  enabled   - the "reconnect" setting
 //  inhibited - the user disconnected, logged out, or retries ran out
@@ -19,8 +24,11 @@
 //              session); this reconnects even when the setting is off
 //  superseded - another connection took over the session (exclusive
 //              sessions); reconnecting would take it back from that user
-export function shouldAutoReconnect({ enabled, inhibited, refused, graceful, serverAsked, superseded }) {
-    if (inhibited || refused || graceful || superseded) {
+//  loggedOut - the server closed the connection because the login ended
+//              (CLOSE_LOGGED_OUT); this wins over serverAsked, since Log
+//              out also restarts the Windows server
+export function shouldAutoReconnect({ enabled, inhibited, refused, graceful, serverAsked, superseded, loggedOut }) {
+    if (inhibited || refused || graceful || superseded || loggedOut) {
         return false;
     }
     return enabled === true || serverAsked === true;

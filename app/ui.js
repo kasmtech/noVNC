@@ -45,7 +45,7 @@ import * as WebUtil from "./webutil.js";
 import * as WebAuth from "./webauth.js";
 import ConnectionQueryDialog from "./connection-query.js";
 import LogoutConfirmDialog from "./logout-confirm.js";
-import { shouldAutoReconnect } from "./reconnect.js";
+import { shouldAutoReconnect, CLOSE_LOGGED_OUT } from "./reconnect.js";
 import { uuidv4 } from '../core/util/strings.js';
 import BasicChart from '../core/chart.js';
 import {
@@ -2381,6 +2381,20 @@ const UI = {
         UI.showLoggedOut();
     },
 
+    // The server closed this connection because its login ended: Log out
+    // in another browser of the same user (or this login's token was
+    // revoked). Forget this browser's credentials, as on Disconnect, so
+    // neither Connect nor a reload signs back in without them.
+    async endedByLogout() {
+        UI.loggedOut = true;
+        UI.inhibitReconnect = true;
+        UI.loggedOutMessage = { text: _("You were logged out from another browser or tab."),
+                                level: 'warn' };
+        UI.webAuth.token = null;
+        await WebAuth.forgetCredentials(UI.webAuth.method);
+        UI.showLoggedOut();
+    },
+
     // What the page shows after Disconnect or Log out, until the user
     // signs in again.
     showLoggedOut() {
@@ -2515,6 +2529,7 @@ const UI = {
             graceful: detail.serverNotice?.graceful,
             serverAsked: detail.serverNotice?.reconnect,
             superseded: detail.serverNotice?.superseded,
+            loggedOut: detail.code === CLOSE_LOGGED_OUT,
         });
     },
 
@@ -2578,6 +2593,9 @@ const UI = {
         } else if (UI.loggedOut) {
             UI.updateVisualState('disconnected');
             UI.showLoggedOut();
+        } else if (e.detail.code === CLOSE_LOGGED_OUT) {
+            UI.updateVisualState('disconnected');
+            UI.endedByLogout();
         } else if (UI.connectionRefused) {
             // Keep the refusal reason securityFailed() showed.
             UI.updateVisualState('disconnected');

@@ -44,6 +44,7 @@ import { MouseButtonMapper, XVNC_BUTTONS } from "../core/mousebuttonmapper.js";
 import * as WebUtil from "./webutil.js";
 import * as WebAuth from "./webauth.js";
 import ConnectionQueryDialog from "./connection-query.js";
+import { shouldAutoReconnect } from "./reconnect.js";
 import { uuidv4 } from '../core/util/strings.js';
 import BasicChart from '../core/chart.js';
 import {
@@ -85,6 +86,7 @@ const UI = {
     controlbarMouseDownOffsetY: 0,
 
     inhibitReconnect: true,
+    connectionRefused: false,
     reconnectCallback: null,
     reconnectPassword: null,
     // Server authentication (see webauth.js): method 'basic' or 'jwt',
@@ -2079,6 +2081,8 @@ const UI = {
             return;
         }
 
+        UI.connectionRefused = false;
+
         const host = UI.getSetting('host');
         const port = UI.getSetting('port');
         const path = UI.getSetting('path');
@@ -2450,9 +2454,12 @@ const UI = {
 
     shouldAutoReconnectDisconnect(e) {
         const detail = e.detail || {};
-        return UI.getSetting('reconnect', false) === true &&
-               !UI.inhibitReconnect &&
-               !detail.serverNotice?.graceful;
+        return shouldAutoReconnect({
+            enabled: UI.getSetting('reconnect', false),
+            inhibited: UI.inhibitReconnect,
+            refused: UI.connectionRefused,
+            graceful: detail.serverNotice?.graceful,
+        });
     },
 
     getReconnectRetries() {
@@ -2540,6 +2547,9 @@ const UI = {
     },
 
     securityFailed(e) {
+        // The server refused this connection; reconnecting would only
+        // repeat the refusal (see app/reconnect.js).
+        UI.connectionRefused = true;
         let msg = "";
         // On security failures we might get a string with a reason
         // directly from the server. Note that we can't control if

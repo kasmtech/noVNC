@@ -17,8 +17,10 @@
 //  serverAsked - the server announced a restart and asked clients to
 //              connect again (e.g. the Windows console moved to another
 //              session); this reconnects even when the setting is off
-export function shouldAutoReconnect({ enabled, inhibited, refused, graceful, serverAsked }) {
-    if (inhibited || refused || graceful) {
+//  superseded - another connection took over the session (exclusive
+//              sessions); reconnecting would take it back from that user
+export function shouldAutoReconnect({ enabled, inhibited, refused, graceful, serverAsked, superseded }) {
+    if (inhibited || refused || graceful || superseded) {
         return false;
     }
     return enabled === true || serverAsked === true;

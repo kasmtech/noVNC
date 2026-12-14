@@ -2463,6 +2463,7 @@ const UI = {
             refused: UI.connectionRefused,
             graceful: detail.serverNotice?.graceful,
             serverAsked: detail.serverNotice?.reconnect,
+            superseded: detail.serverNotice?.superseded,
         });
     },
 
@@ -2529,6 +2530,10 @@ const UI = {
         } else if (UI.connectionRefused) {
             // Keep the refusal reason securityFailed() showed.
             UI.updateVisualState('disconnected');
+        } else if (e.detail.serverNotice?.superseded) {
+            UI.updateVisualState('disconnected');
+            UI.showStatus(e.detail.serverNotice.reason ||
+                          _("Another connection took over the session"), 'warn');
         } else if (!e.detail.clean) {
             UI.updateVisualState('disconnected');
             if (wasConnected) {

@@ -4462,8 +4462,11 @@ export default class RFB extends EventTargetMixin {
 
         const graceful = (flags & 0x1) !== 0;
         // The server restarts and expects this client to connect again.
-        const reconnect = !graceful && (flags & 0x2) !== 0;
-        this._serverDisconnectNotice = { flags, reason, graceful, reconnect };
+        // Another connection took over the session: reconnecting would take
+        // it back, so this client stays disconnected.
+        const superseded = (flags & 0x4) !== 0;
+        const reconnect = !graceful && !superseded && (flags & 0x2) !== 0;
+        this._serverDisconnectNotice = { flags, reason, graceful, reconnect, superseded };
 
         if (reason !== null) {
             this._disconnectReason = reason;

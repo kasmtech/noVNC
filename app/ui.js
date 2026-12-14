@@ -2327,12 +2327,11 @@ const UI = {
         UI.hideControlInput('noVNC_displays_button');
     },
 
-    // Disconnect: ends the web login, not just this connection. The token
-    // kept in this tab is dropped and refused by the server from now on (it
-    // also closes every connection opened with it); with Basic auth the
-    // server closes the user's connections and the browser's saved
-    // credentials are replaced (webauth.js). A page reload then asks for
-    // credentials again. The desktop session keeps running (see Log out,
+    // Disconnect: ends this browser's web login. The token kept in this tab
+    // is dropped and refused by the server from now on; with Basic auth the
+    // browser's saved credentials are replaced (webauth.js). A page reload
+    // then asks for credentials again. The user's other browsers stay
+    // connected and the desktop session keeps running (see Log out,
     // UI.desktopLogout).
     async logout() {
         const token = UI.webAuth.token;
@@ -2359,8 +2358,8 @@ const UI = {
         UI.logoutConfirmDialog.show(UI.webAuth.desktopOs);
     },
 
-    // Ends the web login like Disconnect (UI.logout), and asks the server
-    // to sign the user out of their desktop session.
+    // Ends every web login of the user, in every browser, and asks the
+    // server to sign the user out of their desktop session.
     async desktopLogout() {
         const token = UI.webAuth.token;
         UI.loggedOut = true;

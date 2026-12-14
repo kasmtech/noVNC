@@ -202,10 +202,8 @@ export function replaceBasicCredentials(xhrFactory = () => new XMLHttpRequest())
 // After the server refused a connection (another account owns the
 // session, the server is in use, a user rejected it): forgets this
 // browser's credentials so the next attempt can sign in as someone else.
-// Client side only. It does not call the server's logout, which for Basic
-// closes every connection of that user, e.g. the same user's working
-// session in another browser. The Basic replacement (LOGOUT_USER, empty
-// password) closes nothing. Never rejects.
+// Client side only: there is no login to end on the server. The Basic
+// replacement (LOGOUT_USER, empty password) closes nothing. Never rejects.
 export async function forgetCredentials(method, {
     xhrFactory = () => new XMLHttpRequest(),
     storage = window.sessionStorage,
@@ -254,10 +252,11 @@ async function endLogin(method, token, desktop, fetchFn, xhrFactory, storage) {
     return {confirmed, answer};
 }
 
-// Ends the web login (Disconnect): forgets the token kept in this tab,
-// tells the server (POST api/auth/logout), which refuses the token from
-// then on (or, for Basic, closes the user's connections), and for Basic
-// replaces the browser's credentials. The desktop session keeps running.
+// Ends this browser's web login (Disconnect): forgets the token kept in
+// this tab, tells the server (POST api/auth/logout), which refuses the
+// token from then on, and for Basic replaces the browser's credentials.
+// The user's other browsers stay connected and the desktop session keeps
+// running.
 // Never rejects: even if the server cannot be reached, nothing here signs
 // back in. Resolves to true when the server confirmed the logout.
 export async function logout(method, token, {
@@ -268,9 +267,10 @@ export async function logout(method, token, {
     return (await endLogin(method, token, false, fetchFn, xhrFactory, storage)).confirmed;
 }
 
-// Log out: as logout(), and asks the server to sign the user out of their
-// desktop session too (the server offers it as desktop_logout in
-// api/auth/info). Resolves to {confirmed, desktopLoggedOut, desktopError}:
+// Log out: ends every web login of the user (the server closes all of the
+// user's connections and refuses their earlier tokens), and asks the
+// server to sign the user out of their desktop session too (offered as
+// desktop_logout in api/auth/info). Resolves to {confirmed, desktopLoggedOut, desktopError}:
 // whether the server ended the web login, whether it signed the desktop
 // out, and if not, its reason. Never rejects.
 export async function logoutDesktop(method, token, {

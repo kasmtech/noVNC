@@ -87,6 +87,9 @@ const UI = {
 
     inhibitReconnect: true,
     connectionRefused: false,
+    // Set when a refused connection made the browser forget its Basic
+    // credentials: the next Connect reloads so the browser asks again.
+    credentialsForgotten: false,
     reconnectCallback: null,
     reconnectPassword: null,
     // Server authentication (see webauth.js): method 'basic' or 'jwt',
@@ -2098,7 +2101,7 @@ const UI = {
 
         // After a Basic logout the browser holds replacement credentials
         // that cannot connect: reload, so it shows its login prompt.
-        if (UI.loggedOut && UI.webAuth.method !== 'jwt') {
+        if ((UI.loggedOut || UI.credentialsForgotten) && UI.webAuth.method !== 'jwt') {
             window.location.reload();
             return;
         }
@@ -2459,6 +2462,7 @@ const UI = {
             inhibited: UI.inhibitReconnect,
             refused: UI.connectionRefused,
             graceful: detail.serverNotice?.graceful,
+            serverAsked: detail.serverNotice?.reconnect,
         });
     },
 
@@ -2522,6 +2526,9 @@ const UI = {
         } else if (UI.loggedOut) {
             UI.updateVisualState('disconnected');
             UI.showLoggedOut();
+        } else if (UI.connectionRefused) {
+            // Keep the refusal reason securityFailed() showed.
+            UI.updateVisualState('disconnected');
         } else if (!e.detail.clean) {
             UI.updateVisualState('disconnected');
             if (wasConnected) {
@@ -2561,6 +2568,29 @@ const UI = {
             msg = _("New connection has been rejected");
         }
         UI.showStatus(msg, 'error');
+        UI.forgetLoginAfterRefusal(msg);
+    },
+
+    // A refused connection most often means this browser signed in as the
+    // wrong account (another one owns the session), and with nothing
+    // connected there is no Log out button. Forget the credentials here so
+    // the next attempt asks for them; see WebAuth.forgetCredentials.
+    // A token handed over by Kasm Workspaces (jwt without a login form) is
+    // kept: there is no other account to choose here.
+    async forgetLoginAfterRefusal(msg) {
+        const method = UI.webAuth.method;
+        if (method === 'jwt' && !UI.webAuth.login) {
+            return;
+        }
+        if (method === 'jwt') {
+            UI.webAuth.token = null;
+        }
+        await WebAuth.forgetCredentials(method);
+        if (method === 'jwt' && UI.webAuth.login) {
+            UI.showLogin(msg);
+        } else if (method === 'basic') {
+            UI.credentialsForgotten = true;
+        }
     },
 
     switchToImageMode(e) {

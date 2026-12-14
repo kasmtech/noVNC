@@ -14,6 +14,12 @@
 //              refusal, prompt the session's users again and count toward
 //              the server's failed-login blacklist.
 //  graceful  - the server announced an orderly shutdown
-export function shouldAutoReconnect({ enabled, inhibited, refused, graceful }) {
-    return enabled === true && !inhibited && !refused && !graceful;
+//  serverAsked - the server announced a restart and asked clients to
+//              connect again (e.g. the Windows console moved to another
+//              session); this reconnects even when the setting is off
+export function shouldAutoReconnect({ enabled, inhibited, refused, graceful, serverAsked }) {
+    if (inhibited || refused || graceful) {
+        return false;
+    }
+    return enabled === true || serverAsked === true;
 }

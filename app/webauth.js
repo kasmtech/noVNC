@@ -193,6 +193,24 @@ export function replaceBasicCredentials(xhrFactory = () => new XMLHttpRequest())
     });
 }
 
+// After the server refused a connection (another account owns the
+// session, the server is in use, a user rejected it): forgets this
+// browser's credentials so the next attempt can sign in as someone else.
+// Client side only. It does not call the server's logout, which for Basic
+// closes every connection of that user, e.g. the same user's working
+// session in another browser. The Basic replacement (LOGOUT_USER, empty
+// password) closes nothing. Never rejects.
+export async function forgetCredentials(method, {
+    xhrFactory = () => new XMLHttpRequest(),
+    storage = window.sessionStorage,
+} = {}) {
+    clearToken(storage);
+    if (method === 'basic') {
+        return replaceBasicCredentials(xhrFactory);
+    }
+    return true;
+}
+
 // Ends the web login: forgets the token kept in this tab, tells the server
 // (POST api/auth/logout), which refuses the token from then on (or, for
 // Basic, closes the user's connections), and for Basic replaces the

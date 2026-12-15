@@ -45,7 +45,7 @@ import * as WebUtil from "./webutil.js";
 import * as WebAuth from "./webauth.js";
 import ConnectionQueryDialog from "./connection-query.js";
 import LogoutConfirmDialog from "./logout-confirm.js";
-import { shouldAutoReconnect, CLOSE_LOGGED_OUT } from "./reconnect.js";
+import { shouldAutoReconnect, serverAskedReconnect, CLOSE_LOGGED_OUT } from "./reconnect.js";
 import { uuidv4 } from '../core/util/strings.js';
 import BasicChart from '../core/chart.js';
 import {
@@ -2527,7 +2527,7 @@ const UI = {
             inhibited: UI.inhibitReconnect,
             refused: UI.connectionRefused,
             graceful: detail.serverNotice?.graceful,
-            serverAsked: detail.serverNotice?.reconnect,
+            serverAsked: serverAskedReconnect(detail),
             superseded: detail.serverNotice?.superseded,
             loggedOut: detail.code === CLOSE_LOGGED_OUT,
         });

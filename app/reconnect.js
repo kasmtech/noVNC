@@ -9,6 +9,12 @@
 // another browser of the same user, or this login's token was revoked.
 export const CLOSE_LOGGED_OUT = 4001;
 
+// WebSocket close code the server sends when it is restarting and asks the
+// client to connect again (KASM_WS_CLOSE_RECONNECT): the Windows console
+// moved to another session. Same as the disconnect notice's reconnect
+// flag, which a reset of the server's internal connection can lose.
+export const CLOSE_RECONNECT = 4002;
+
 // Whether the client should reconnect by itself after a disconnect.
 //  enabled   - the "reconnect" setting
 //  inhibited - the user disconnected, logged out, or retries ran out
@@ -32,4 +38,11 @@ export function shouldAutoReconnect({ enabled, inhibited, refused, graceful, ser
         return false;
     }
     return enabled === true || serverAsked === true;
+}
+
+// Whether a disconnect event's detail says the server asked this client to
+// connect again: the disconnect notice's reconnect flag, or, when that
+// notice was lost, the close code.
+export function serverAskedReconnect(detail) {
+    return detail?.serverNotice?.reconnect === true || detail?.code === CLOSE_RECONNECT;
 }

@@ -2066,6 +2066,12 @@ const UI = {
             UI.connect();
         } catch (e) {
             Log.Warn("Login failed: " + e.message);
+            if (e.code !== 'otp_required' &&
+                await WebAuth.authChanged(UI.webAuth.method, UI.webAuth.login)) {
+                Log.Warn("The server's login method changed; reloading");
+                window.location.reload();
+                return;
+            }
             if (e.code === 'otp_required' && !otpAsked) {
                 // Keep the password: the next submit sends it with the code.
                 UI.showLoginOtp(true);

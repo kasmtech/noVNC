@@ -134,6 +134,15 @@ export async function fetchAuthInfo(fetchFn = window.fetch.bind(window)) {
     }
 }
 
+// Whether the server now authenticates differently from what this page
+// loaded with (an admin switched WebAuthMethod while the page was open).
+// A login form then posts to an endpoint the server no longer has, or the
+// browser's Basic prompt answers it; only a reload gets the right page.
+export async function authChanged(method, loginForm, fetchFn = window.fetch.bind(window)) {
+    const info = await fetchAuthInfo(fetchFn);
+    return info.method !== method || info.login !== loginForm;
+}
+
 // Signs in on the server's login endpoint. Resolves to the token; rejects
 // with an Error whose status is the HTTP status (401 for wrong credentials)
 // and whose code is the server's error: 'invalid_credentials', or

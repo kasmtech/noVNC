@@ -2616,6 +2616,7 @@ const UI = {
                               'error');
             } else {
                 UI.showStatus(_("Failed to connect to server"), 'error');
+                UI.checkTokenAfterFailure();
             }
         } else {
             UI.updateVisualState('disconnected');
@@ -2630,6 +2631,33 @@ const UI = {
         if (UI.forceReconnect) {
             UI.forceReconnect = false;
             UI.connect(null, UI.reconnectPassword);
+        }
+    },
+
+    // A websocket the server refused at the upgrade (its token was revoked
+    // by a Log out, or expired) fails like an unreachable server: the
+    // browser does not say why. Ask the server about the token, and if it
+    // refuses it, forget it and ask for a new login instead of offering a
+    // Connect that would fail the same way.
+    async checkTokenAfterFailure() {
+        const token = UI.webAuth.token;
+        if (UI.webAuth.method !== 'jwt' || !token) {
+            return;
+        }
+        if (!await WebAuth.tokenRefused(token)) {
+            return;
+        }
+        if (UI.webAuth.token !== token || UI.connected) {
+            return;    // signed in again meanwhile
+        }
+        UI.webAuth.token = null;
+        await WebAuth.forgetCredentials('jwt');
+        if (UI.webAuth.login) {
+            UI.hideStatus();    // "Failed to connect" was the wrong reason
+            UI.showLogin(_("Your login has ended. Sign in again."));
+        } else {
+            UI.showStatus(_("Your access has ended. Open the session again from where you started it."),
+                          'error', 0x7fffffff);
         }
     },
 

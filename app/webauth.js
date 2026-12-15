@@ -143,6 +143,32 @@ export async function authChanged(method, loginForm, fetchFn = window.fetch.bind
     return info.method !== method || info.login !== loginForm;
 }
 
+// Whether the server refuses this token (a Log out revoked it, it expired,
+// or the server no longer trusts its issuer). A browser is not told why a
+// websocket failed to open, so after a failed connection the page asks
+// api/auth/info, which answers "token": "refused" for a token it would not
+// accept. False when the server accepts it or cannot say (unreachable,
+// an older server): then the failure was something else.
+export async function tokenRefused(token, fetchFn = window.fetch.bind(window)) {
+    if (!token) {
+        return false;
+    }
+    try {
+        const response = await fetchFn('api/auth/info', {
+            cache: 'no-store',
+            credentials: 'same-origin',
+            headers: {Authorization: 'Bearer ' + token},
+        });
+        if (!response.ok) {
+            return false;
+        }
+        const info = await response.json();
+        return info.token === 'refused';
+    } catch (e) {
+        return false;
+    }
+}
+
 // Signs in on the server's login endpoint. Resolves to the token; rejects
 // with an Error whose status is the HTTP status (401 for wrong credentials)
 // and whose code is the server's error: 'invalid_credentials', or

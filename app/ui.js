@@ -3270,7 +3270,7 @@ const UI = {
     recenter() {
         const monitors = UI.sortedMonitors
         UI.removeSpaces()
-        UI.removeOverlaps()
+        UI.removeOverlaps();
         if (!monitors.length) {
             return;
         }
@@ -3316,34 +3316,34 @@ const UI = {
     // backends with real displays (Windows) refuse overlapping monitors.
     // Push each monitor out of the ones before it, along the shorter axis.
     removeOverlaps() {
-        const monitors = UI.sortedMonitors
+        const monitors = UI.sortedMonitors;
         const overlaps = (a, b) =>
             a.x < b.x + b.w && b.x < a.x + a.w &&
-            a.y < b.y + b.h && b.y < a.y + a.h
+            a.y < b.y + b.h && b.y < a.y + a.h;
         for (let i = 1; i < monitors.length; i++) {
-            const a = monitors[i]
+            const a = monitors[i];
             for (let tries = 0; tries < monitors.length * 4; tries++) {
-                const p = monitors.slice(0, i).find(b => overlaps(a, b))
+                const p = monitors.slice(0, i).find(b => overlaps(a, b));
                 if (!p) {
-                    break
+                    break;
                 }
-                const right = p.x + p.w - a.x
-                const left = a.x + a.w - p.x
-                const down = p.y + p.h - a.y
-                const up = a.y + a.h - p.y
-                const moveX = Math.min(right, left)
-                const moveY = Math.min(down, up)
+                const right = p.x + p.w - a.x;
+                const left = a.x + a.w - p.x;
+                const down = p.y + p.h - a.y;
+                const up = a.y + a.h - p.y;
+                const moveX = Math.min(right, left);
+                const moveY = Math.min(down, up);
                 if (moveX < moveY) {
-                    a.x += right <= left ? right : -left
+                    a.x += right <= left ? right : -left;
                 } else {
-                    a.y += down <= up ? down : -up
+                    a.y += down <= up ? down : -up;
                 }
             }
             if (monitors.slice(0, i).some(b => overlaps(a, b))) {
                 // Still stuck between others: put it after the rightmost.
-                const placed = monitors.slice(0, i)
-                a.x = Math.max(...placed.map(b => b.x + b.w))
-                a.y = placed[0].y
+                const placed = monitors.slice(0, i);
+                a.x = Math.max(...placed.map(b => b.x + b.w));
+                a.y = placed[0].y;
             }
         }
     },

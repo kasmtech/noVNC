@@ -2652,8 +2652,10 @@ const UI = {
         }
         UI.webAuth.token = null;
         await WebAuth.forgetCredentials('jwt');
+        // "Failed to connect" was the wrong reason, and showStatus() keeps
+        // an error already on screen: clear it first.
+        UI.hideStatus();
         if (UI.webAuth.login) {
-            UI.hideStatus();    // "Failed to connect" was the wrong reason
             UI.showLogin(_("Your login has ended. Sign in again."));
         } else {
             UI.showStatus(_("Your access has ended. Open the session again from where you started it."),

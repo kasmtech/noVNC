@@ -1986,13 +1986,8 @@ const UI = {
         const info = await WebAuth.fetchAuthInfo();
         UI.webAuth.method = info.method;
         UI.webAuth.login = info.login;
-        UI.webAuth.desktopLogout = info.desktopLogout;
         UI.webAuth.desktopOs = info.desktopOs;
-        // Log out (signs out of the desktop too) only where the server can.
-        const logoutDiv = document.getElementById('noVNC_logout_button_div');
-        if (logoutDiv) {
-            logoutDiv.classList.toggle('noVNC_hidden', !info.desktopLogout);
-        }
+        UI.showDesktopLogout(info.desktopLogout);
         if (info.method !== 'jwt') {
             return;
         }
@@ -2000,8 +1995,33 @@ const UI = {
         if (WebAuth.tokenUsable(token)) {
             UI.webAuth.token = token;
             WebAuth.storeToken(token);
+            UI.refreshDesktopLogout();
         } else {
             WebAuth.clearToken();
+        }
+    },
+
+    // Log out also signs out of the desktop: offered only where the server
+    // can, and only to a login that may control the desktop (the server
+    // refuses a view-only one; it gets Disconnect alone).
+    showDesktopLogout(show) {
+        UI.webAuth.desktopLogout = show;
+        const logoutDiv = document.getElementById('noVNC_logout_button_div');
+        if (logoutDiv) {
+            logoutDiv.classList.toggle('noVNC_hidden', !show);
+        }
+    },
+
+    // Asks the server about this login once there is a token: the first
+    // api/auth/info (before sign-in) only says what the server can do.
+    async refreshDesktopLogout() {
+        const token = UI.webAuth.token;
+        if (UI.webAuth.method !== 'jwt' || !token) {
+            return;
+        }
+        const info = await WebAuth.fetchAuthInfo(undefined, token);
+        if (UI.webAuth.token === token) {
+            UI.showDesktopLogout(info.desktopLogout);
         }
     },
 
@@ -2061,6 +2081,7 @@ const UI = {
                                               otpAsked ? otpField.value : '');
             UI.webAuth.token = token;
             WebAuth.storeToken(token);
+            UI.refreshDesktopLogout();
             UI.loggedOut = false;
             UI.hideLogin();
             UI.connect();

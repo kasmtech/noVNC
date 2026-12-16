@@ -115,9 +115,14 @@ export function protocolsFor(token) {
 
 // Asks the server how it authenticates. Servers without /api/auth/info, or
 // that cannot be asked, are treated as Basic (the browser handles that).
-export async function fetchAuthInfo(fetchFn = window.fetch.bind(window)) {
+// With a token, desktopLogout is about that login: false for a view-only one.
+export async function fetchAuthInfo(fetchFn = window.fetch.bind(window), token = null) {
     try {
-        const response = await fetchFn('api/auth/info', {cache: 'no-store', credentials: 'same-origin'});
+        const options = {cache: 'no-store', credentials: 'same-origin'};
+        if (token) {
+            options.headers = {Authorization: 'Bearer ' + token};
+        }
+        const response = await fetchFn('api/auth/info', options);
         if (!response.ok) {
             return {method: 'basic', login: false, desktopLogout: false, desktopOs: ''};
         }

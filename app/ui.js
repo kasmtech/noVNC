@@ -2076,8 +2076,9 @@ const UI = {
         }
         button.disabled = true;
         error.textContent = '';
+        const sentPassword = passwordField.value;
         try {
-            const token = await WebAuth.login(username, passwordField.value, undefined,
+            const token = await WebAuth.login(username, sentPassword, undefined,
                                               otpAsked ? otpField.value : '');
             UI.webAuth.token = token;
             WebAuth.storeToken(token);
@@ -2100,7 +2101,8 @@ const UI = {
                 return;
             }
             UI.showLoginOtp(false);
-            passwordField.value = '';
+            // Typed while the server was answering: keep it.
+            WebAuth.clearIfUnchanged(passwordField, sentPassword);
             passwordField.focus();
             if (e.status !== 401) {
                 error.textContent = _("Sign-in failed. Try again later.");

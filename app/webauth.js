@@ -217,6 +217,17 @@ export async function login(username, password, fetchFn = window.fetch.bind(wind
 // User name of the credentials that replace the real ones on a Basic
 // logout. The empty password is what the server recognises: it is never a
 // login.
+// After a refused login, empties a login form field only if it still holds
+// what was sent. A refusal can take seconds (the OS delays failed logins),
+// and whatever the user typed in the meantime is theirs to keep.
+export function clearIfUnchanged(field, sent) {
+    if (field.value !== sent) {
+        return false;
+    }
+    field.value = '';
+    return true;
+}
+
 export const LOGOUT_USER = 'logout';
 
 // Makes the browser forget the Basic credentials it sends with every

@@ -71,6 +71,12 @@ const parseRelayPacket = (data) => {
 
 const KASM_SMARTCARD_EXTENSION_ID = "cjkohjfgidilbllbjkdhpoeonjanpomo";
 
+// Errors the extension returns when the PC/SC service went away or restarted, which retires
+// every context and card handle it had given out: SCARD_E_NO_SERVICE, SCARD_E_SERVICE_STOPPED
+// and SCARD_E_INVALID_HANDLE.
+const STALE_SESSION_ERRORS = new Set(["0x8010001d", "0x8010001e", "0x80100003"]);
+const isStaleSessionError = (error) => STALE_SESSION_ERRORS.has(String(error?.message).toLowerCase());
+
 class SmartcardSession {
   constructor() {
     this.context = null;
@@ -136,6 +142,17 @@ class SmartcardSession {
     }
   }
 
+  // Forgets the context and card without releasing them: the extension has already retired
+  // them, and releasing a retired handle only fails. The next power on or transmit connects
+  // again on new ones, and the next status request queries the reader afresh.
+  invalidate() {
+    this.context = null;
+    this.cardHandle = null;
+    this.activeProtocol = null;
+    this.lastTransmitAt = null;
+    this.lastRefreshAt = null;
+  }
+
   async powerOn() {
     this.context = this.context || (await this._establishContext());
 
@@ -163,14 +180,24 @@ class SmartcardSession {
       await this._beginTransaction();
     } catch (error) {}
 
+    let transmitFailed = false;
+
     try {
       this.lastTransmitAt = Date.now();
       return await this._transmit(apdu);
     } catch (error) {
+      transmitFailed = true;
       this.lastTransmitAt = null;
       throw error;
     } finally {
-      await this._endTransaction();
+      try {
+        await this._endTransaction();
+      } catch (error) {
+        // A failed transmit is what the caller needs to hear about, not the cleanup after it.
+        if (!transmitFailed) {
+          throw error;
+        }
+      }
     }
   }
 
@@ -311,6 +338,12 @@ export default async (rfb) => {
           throw new Error(`Unknown binary command: 0x${command.toString(16)}`);
       }
     } catch (error) {
+      // Keeping a context or card from before a service loss would fail every request from
+      // here on, until the reader is unplugged (the status poll then clears them).
+      if (isStaleSessionError(error)) {
+        clientSession.invalidate();
+      }
+
       Log.Error(`Failed to process command: ${error.message}`);
       sendSmartcardResponse(RESPONSE_ERROR, new TextEncoder().encode(error.message));
     }

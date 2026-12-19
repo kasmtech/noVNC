@@ -14,6 +14,7 @@ export const messages = {
     msgTypeTextInputFocus: 194,
     msgTypeTextInputFields: 195,
     msgTypeWebrtc: 196,
+    msgTypeConnectionQuery: 197,
     msgTypeUserAddedToSession: 253,
     msgTypeUserRemovedFromSession: 254
 };

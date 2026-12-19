@@ -42,6 +42,7 @@ export const encodings = {
     pseudoEncodingDirectMouse: -1884,
     pseudoEncodingTouch: -1883,
     pseudoEncodingImageChannelMarker: -1882,
+    pseudoEncodingConnectionQuery: -1881,
 
     pseudoEncodingHardwareProfile0: -1170,
     pseudoEncodingHardwareProfile4: -1166,

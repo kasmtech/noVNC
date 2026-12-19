@@ -271,6 +271,120 @@ select:active {
  * ----------------------------------------
  */
 
+/* ----------------------------------------
+ * Sign-in form (WebAuthMethod jwt, app/webauth.js)
+ * ----------------------------------------
+ */
+#noVNC_login_dlg {
+  z-index: 1001;
+  visibility: hidden;
+}
+#noVNC_login_dlg.noVNC_open {
+  visibility: visible;
+}
+#noVNC_login_form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 280px;
+  max-width: 90%;
+  padding: 20px;
+  color: #fff;
+  background: rgba(33, 33, 33, 0.95);
+  border-radius: 8px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+  font-family: sans-serif;
+}
+#noVNC_login_form .noVNC_login_title {
+  font-size: 18px;
+  font-weight: bold;
+  margin-bottom: 6px;
+}
+#noVNC_login_form label {
+  font-size: 13px;
+}
+#noVNC_login_otp_group:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+#noVNC_login_form input[type=text],
+#noVNC_login_form input[type=password] {
+  padding: 6px 8px;
+  font-size: 14px;
+  border: 1px solid #666;
+  border-radius: 4px;
+  background: #fff;
+  color: #000;
+}
+#noVNC_login_error {
+  min-height: 1.2em;
+  font-size: 13px;
+  color: #ff8a80;
+}
+#noVNC_login_button {
+  float: none;
+  align-self: flex-end;
+  padding: 6px 16px;
+}
+
+/* Approve a new connection (connection-query.js) */
+#noVNC_connection_query_dlg {
+  z-index: 1002;
+  visibility: hidden;
+}
+#noVNC_connection_query_dlg.noVNC_open {
+  visibility: visible;
+}
+/* Confirm Log out (logout-confirm.js); its box uses the classes above */
+#noVNC_logout_confirm_dlg {
+  z-index: 1002;
+  visibility: hidden;
+}
+#noVNC_logout_confirm_dlg.noVNC_open {
+  visibility: visible;
+}
+.noVNC_connection_query {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 340px;
+  max-width: 90%;
+  padding: 20px;
+  color: #fff;
+  background: rgba(33, 33, 33, 0.95);
+  border-radius: 8px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+  font-family: sans-serif;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.noVNC_connection_query_title {
+  font-size: 18px;
+  font-weight: bold;
+}
+#noVNC_connection_query_warning {
+  color: #ffcc80;
+}
+#noVNC_connection_query_warning[hidden] {
+  display: none;
+}
+#noVNC_connection_query_countdown {
+  font-size: 13px;
+  color: #bbb;
+}
+.noVNC_connection_query_buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.noVNC_connection_query_buttons button {
+  padding: 6px 16px;
+  font-size: 14px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
 #noVNC_fallback_error {
   z-index: 1000;
   visibility: hidden;

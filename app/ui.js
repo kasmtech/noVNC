@@ -42,6 +42,10 @@ import KeyTable from "../core/input/keysym.js";
 import RFB from "../core/rfb.js";
 import { MouseButtonMapper, XVNC_BUTTONS } from "../core/mousebuttonmapper.js";
 import * as WebUtil from "./webutil.js";
+import * as WebAuth from "./webauth.js";
+import ConnectionQueryDialog from "./connection-query.js";
+import LogoutConfirmDialog from "./logout-confirm.js";
+import { shouldAutoReconnect, serverAskedReconnect, CLOSE_LOGGED_OUT } from "./reconnect.js";
 import { uuidv4 } from '../core/util/strings.js';
 import BasicChart from '../core/chart.js';
 import {
@@ -50,7 +54,7 @@ import {
     FPS
 } from './constants.js';
 import {encodings} from "../core/encodings.js";
-import { normalizeFrameRate } from "../core/util/frame-rate.js";
+import { normalizeFrameRate, presetFrameRate } from "../core/util/frame-rate.js";
 import CodecDetector, {CODEC_VARIANT_NAMES, preferredCodecs} from "../core/codecs";
 import { perfLogger } from '../core/util/performance-logger.js';
 
@@ -83,8 +87,19 @@ const UI = {
     controlbarMouseDownOffsetY: 0,
 
     inhibitReconnect: true,
+    connectionRefused: false,
+    // Set when a refused connection made the browser forget its Basic
+    // credentials: the next Connect reloads so the browser asks again.
+    credentialsForgotten: false,
     reconnectCallback: null,
     reconnectPassword: null,
+    // Server authentication (see webauth.js): method 'basic' or 'jwt',
+    // whether the server has a login endpoint, and the current token.
+    webAuth: { method: 'basic', login: false, token: null, desktopLogout: false, desktopOs: '' },
+    // Set by Disconnect or Log out until the user signs in again (see
+    // UI.logout), with what showLoggedOut() says meanwhile.
+    loggedOut: false,
+    loggedOutMessage: null,
     reconnectAttempts: 0,
     suppressDisconnectRx: false,
     kasmSessionLastActiveAt: null,
@@ -211,13 +226,20 @@ const UI = {
 
         document.documentElement.classList.remove("noVNC_loading");
 
+        UI.addLoginHandlers();
+
         let autoconnect = WebUtil.getConfigVar('autoconnect', true);
         if (autoconnect === 'true' || autoconnect == '1') {
             autoconnect = true;
-            UI.connect();
         } else {
             autoconnect = false;
         }
+        // Learn how the server authenticates before the first connection.
+        UI.initWebAuth().then(() => {
+            if (autoconnect) {
+                UI.connect();
+            }
+        });
 
         window.parent.postMessage({
             action: "noVNC_initialized",
@@ -544,7 +566,8 @@ const UI = {
     },
 
     addConnectionControlHandlers() {
-        UI.addClickHandle('noVNC_disconnect_button', UI.disconnect);
+        UI.addClickHandle('noVNC_disconnect_button', UI.logout);
+        UI.addClickHandle('noVNC_logout_button', UI.confirmDesktopLogout);
 
         var connect_btn_el = document.getElementById("noVNC_connect_button_2");
         if (typeof(connect_btn_el) != 'undefined' && connect_btn_el != null)
@@ -676,7 +699,7 @@ const UI = {
         UI.addSettingChangeHandler('video_rendering_mode');
         UI.addSettingChangeHandler('video_rendering_mode', UI.updateVideoRenderingMode);
         UI.addSettingChangeHandler('video_quality');
-        UI.addSettingChangeHandler('video_quality', UI.updateQuality);
+        UI.addSettingChangeHandler('video_quality', () => UI.updateQuality(undefined, true));
         UI.addSettingChangeHandler('jpeg_video_quality');
         UI.addSettingChangeHandler('jpeg_video_quality', UI.updateQuality);
         UI.addSettingChangeHandler('webp_video_quality');
@@ -697,12 +720,12 @@ const UI = {
             const value = UI.getSettingElement('framerate_image_mode').value;
             UI.getSettingElement('framerate_streaming_mode').value = value;
             WebUtil.writeSetting('framerate_streaming_mode', value);
-            UI.updateQuality();
+            UI.updateQuality(parseInt(value, 10));
         });
         UI.addSettingChangeHandler('framerate_streaming_mode', () => {
             const value = UI.getSettingElement('framerate_streaming_mode').value;
             WebUtil.writeSetting('framerate_streaming_mode', value);
-            UI.updateQuality();
+            UI.updateQuality(parseInt(value, 10));
         });
         UI.addSettingChangeHandler('compression');
         UI.addSettingChangeHandler('compression', UI.updateCompression);
@@ -1956,6 +1979,143 @@ const UI = {
  *  CONNECTION
  * ------v------*/
 
+    // Finds out whether the server wants a token (WebAuthMethod jwt) and
+    // picks up a token handed over in the URL fragment or kept in this tab.
+    async initWebAuth() {
+        const fromFragment = WebAuth.takeTokenFromFragment();
+        const info = await WebAuth.fetchAuthInfo();
+        UI.webAuth.method = info.method;
+        UI.webAuth.login = info.login;
+        UI.webAuth.desktopOs = info.desktopOs;
+        UI.showDesktopLogout(info.desktopLogout);
+        if (info.method !== 'jwt') {
+            return;
+        }
+        const token = fromFragment || WebAuth.loadToken();
+        if (WebAuth.tokenUsable(token)) {
+            UI.webAuth.token = token;
+            WebAuth.storeToken(token);
+            UI.refreshDesktopLogout();
+        } else {
+            WebAuth.clearToken();
+        }
+    },
+
+    // Log out also signs out of the desktop: offered only where the server
+    // can, and only to a login that may control the desktop (the server
+    // refuses a view-only one; it gets Disconnect alone).
+    showDesktopLogout(show) {
+        UI.webAuth.desktopLogout = show;
+        const logoutDiv = document.getElementById('noVNC_logout_button_div');
+        if (logoutDiv) {
+            logoutDiv.classList.toggle('noVNC_hidden', !show);
+        }
+    },
+
+    // Asks the server about this login once there is a token: the first
+    // api/auth/info (before sign-in) only says what the server can do.
+    async refreshDesktopLogout() {
+        const token = UI.webAuth.token;
+        if (UI.webAuth.method !== 'jwt' || !token) {
+            return;
+        }
+        const info = await WebAuth.fetchAuthInfo(undefined, token);
+        if (UI.webAuth.token === token) {
+            UI.showDesktopLogout(info.desktopLogout);
+        }
+    },
+
+    addLoginHandlers() {
+        document.getElementById('noVNC_login_form')
+            .addEventListener('submit', UI.submitLogin);
+    },
+
+    showLogin(message) {
+        const dlg = document.getElementById('noVNC_login_dlg');
+        const error = document.getElementById('noVNC_login_error');
+        error.textContent = message || '';
+        document.getElementById('noVNC_login_password').value = '';
+        document.getElementById('noVNC_login_button').disabled = false;
+        dlg.classList.add('noVNC_open');
+        const user = document.getElementById('noVNC_login_username');
+        (user.value ? document.getElementById('noVNC_login_password') : user).focus();
+    },
+
+    hideLogin() {
+        document.getElementById('noVNC_login_dlg').classList.remove('noVNC_open');
+        document.getElementById('noVNC_login_password').value = '';
+        UI.showLoginOtp(false);
+    },
+
+    // The one-time code field appears only when the server asked for one.
+    showLoginOtp(show) {
+        const otp = document.getElementById('noVNC_login_otp');
+        document.getElementById('noVNC_login_otp_group').hidden = !show;
+        otp.value = '';
+        if (show) {
+            otp.focus();
+        }
+    },
+
+    async submitLogin(event) {
+        event.preventDefault();
+        const username = document.getElementById('noVNC_login_username').value;
+        const passwordField = document.getElementById('noVNC_login_password');
+        const otpField = document.getElementById('noVNC_login_otp');
+        const otpAsked = !document.getElementById('noVNC_login_otp_group').hidden;
+        const button = document.getElementById('noVNC_login_button');
+        const error = document.getElementById('noVNC_login_error');
+        if (!username || !passwordField.value) {
+            error.textContent = _("Enter your user name and password.");
+            return;
+        }
+        if (otpAsked && !otpField.value) {
+            error.textContent = _("Enter the one-time code.");
+            otpField.focus();
+            return;
+        }
+        button.disabled = true;
+        error.textContent = '';
+        const sentPassword = passwordField.value;
+        try {
+            const token = await WebAuth.login(username, sentPassword, undefined,
+                                              otpAsked ? otpField.value : '');
+            UI.webAuth.token = token;
+            WebAuth.storeToken(token);
+            UI.refreshDesktopLogout();
+            UI.loggedOut = false;
+            UI.hideLogin();
+            UI.connect();
+        } catch (e) {
+            Log.Warn("Login failed: " + e.message);
+            if (e.code !== 'otp_required' &&
+                await WebAuth.authChanged(UI.webAuth.method, UI.webAuth.login)) {
+                Log.Warn("The server's login method changed; reloading");
+                window.location.reload();
+                return;
+            }
+            if (e.code === 'otp_required' && !otpAsked) {
+                // Keep the password: the next submit sends it with the code.
+                UI.showLoginOtp(true);
+                error.textContent = _("Enter the one-time code from your authenticator.");
+                return;
+            }
+            UI.showLoginOtp(false);
+            // Typed while the server was answering: keep it.
+            WebAuth.clearIfUnchanged(passwordField, sentPassword);
+            passwordField.focus();
+            if (e.status !== 401) {
+                error.textContent = _("Sign-in failed. Try again later.");
+            } else if (otpAsked) {
+                error.textContent = _("Wrong user name, password or code.");
+            } else {
+                error.textContent = _("Wrong user name or password.");
+            }
+        } finally {
+            button.disabled = false;
+        }
+    },
+
     connect(event, password) {
         Log.Debug("UI.connect");
 
@@ -1963,6 +2123,8 @@ const UI = {
         if (typeof UI.rfb !== 'undefined') {
             return;
         }
+
+        UI.connectionRefused = false;
 
         const host = UI.getSetting('host');
         const port = UI.getSetting('port');
@@ -1975,6 +2137,26 @@ const UI = {
 
         if (password === null) {
             password = undefined;
+        }
+
+        // After a Basic logout the browser holds replacement credentials
+        // that cannot connect: reload, so it shows its login prompt.
+        if ((UI.loggedOut || UI.credentialsForgotten) && UI.webAuth.method !== 'jwt') {
+            window.location.reload();
+            return;
+        }
+
+        // WebAuthMethod jwt: connect only with a token that is still valid.
+        if (UI.webAuth.method === 'jwt' && !WebAuth.tokenUsable(UI.webAuth.token)) {
+            UI.webAuth.token = null;
+            WebAuth.clearToken();
+            UI.updateVisualState('disconnected');
+            if (UI.webAuth.login) {
+                UI.showLogin();
+            } else {
+                UI.showStatus(_("Your access has expired. Open the session again from where you started it."), 'error');
+            }
+            return;
         }
 
         UI.hideStatus();
@@ -1999,6 +2181,9 @@ const UI = {
         }
         url += '/' + path;
 
+        const wsProtocols = UI.webAuth.method === 'jwt' ?
+            WebAuth.protocolsFor(UI.webAuth.token) : undefined;
+
         UI.monitors = [];
         UI.sortedMonitors = [];
         UI.showControlInput('noVNC_displays_button')
@@ -2009,6 +2194,7 @@ const UI = {
                             shared: UI.getSetting('shared'),
                             repeaterID: UI.getSetting('repeaterID'),
                             credentials: { password: password },
+                            wsProtocols: wsProtocols,
                             videoRenderingMode: UI.getSetting('video_rendering_mode'),
                             lastActiveAt: UI.kasmSessionLastActiveAt,
                             preserveLastActiveAtOnConnect: UI.kasmSessionLastActiveAt !== null,
@@ -2041,6 +2227,8 @@ const UI = {
         UI.rfb.addEventListener("screenregistered", UI.screenRegistered);
         UI.rfb.addEventListener("sharedSessionUserJoin", UI.sharedSessionUserJoin);
         UI.rfb.addEventListener("sharedSessionUserLeft", UI.sharedSessionUserLeft);
+        UI.rfb.addEventListener("connectionquery", UI.connectionQueryShow);
+        UI.rfb.addEventListener("connectionqueryclosed", UI.connectionQueryClosed);
         UI.rfb.addEventListener("imagemode", UI.switchToImageMode);
         UI.rfb.addEventListener("textinputfocus", UI.onTextInputFocus);
         UI.rfb.addEventListener("videocodecschange", (e) => {
@@ -2168,6 +2356,91 @@ const UI = {
         UI.hideControlInput('noVNC_displays_button');
     },
 
+    // Disconnect: ends this browser's web login. The token kept in this tab
+    // is dropped and refused by the server from now on; with Basic auth the
+    // browser's saved credentials are replaced (webauth.js). A page reload
+    // then asks for credentials again. The user's other browsers stay
+    // connected and the desktop session keeps running (see Log out,
+    // UI.desktopLogout).
+    async logout() {
+        const token = UI.webAuth.token;
+        UI.loggedOut = true;
+        UI.loggedOutMessage = null;
+        UI.webAuth.token = null;
+        // Disconnect first, so the server closing the connection is not
+        // taken for a dropped one and reconnected.
+        if (UI.rfb) {
+            UI.disconnect();
+        }
+        await WebAuth.logout(UI.webAuth.method, token);
+        UI.showLoggedOut();
+    },
+
+    // Log out: asks first, since it also signs the user out of their
+    // desktop session on the server (only offered when the server can).
+    confirmDesktopLogout() {
+        if (!UI.logoutConfirmDialog) {
+            UI.logoutConfirmDialog = new LogoutConfirmDialog(document.body, UI.desktopLogout,
+                                                             { translate: _ });
+        }
+        UI.closeControlbar();
+        UI.logoutConfirmDialog.show(UI.webAuth.desktopOs);
+    },
+
+    // Ends every web login of the user, in every browser, and asks the
+    // server to sign the user out of their desktop session.
+    async desktopLogout() {
+        const token = UI.webAuth.token;
+        UI.loggedOut = true;
+        UI.loggedOutMessage = { text: _("Logging out of the desktop session..."), level: 'normal' };
+        UI.webAuth.token = null;
+        if (UI.rfb) {
+            UI.disconnect();
+        }
+        const result = await WebAuth.logoutDesktop(UI.webAuth.method, token);
+        if (result.desktopLoggedOut) {
+            UI.loggedOutMessage = { text: _("You have logged out of the desktop session."), level: 'normal' };
+        } else {
+            let text = _("You have disconnected, but the desktop session could not be signed out.");
+            if (result.desktopError) {
+                text += " (" + result.desktopError + ")";
+            }
+            UI.loggedOutMessage = { text, level: 'warn' };
+        }
+        UI.showLoggedOut();
+    },
+
+    // The server closed this connection because its login ended: Log out
+    // in another browser of the same user (or this login's token was
+    // revoked). Forget this browser's credentials, as on Disconnect, so
+    // neither Connect nor a reload signs back in without them.
+    async endedByLogout() {
+        UI.loggedOut = true;
+        UI.inhibitReconnect = true;
+        UI.loggedOutMessage = { text: _("You were logged out from another browser or tab."),
+                                level: 'warn' };
+        UI.webAuth.token = null;
+        await WebAuth.forgetCredentials(UI.webAuth.method);
+        UI.showLoggedOut();
+    },
+
+    // What the page shows after Disconnect or Log out, until the user
+    // signs in again.
+    showLoggedOut() {
+        const forever = 0x7fffffff;    // setTimeout's longest delay
+        const msg = UI.loggedOutMessage ? UI.loggedOutMessage.text
+            : _("You have disconnected and your credentials were cleared.");
+        const level = UI.loggedOutMessage ? UI.loggedOutMessage.level : 'normal';
+        if (UI.webAuth.method === 'jwt' && UI.webAuth.login) {
+            UI.showLogin(msg);
+        } else if (UI.webAuth.method === 'jwt') {
+            UI.showStatus(msg + " " + _("Open the session again from where you started it."),
+                          level, forever);
+        } else {
+            UI.showStatus(msg, level, forever);
+        }
+    },
+
     reconnect() {
         UI.reconnectCallback = null;
 
@@ -2278,9 +2551,15 @@ const UI = {
 
     shouldAutoReconnectDisconnect(e) {
         const detail = e.detail || {};
-        return UI.getSetting('reconnect', false) === true &&
-               !UI.inhibitReconnect &&
-               !detail.serverNotice?.graceful;
+        return shouldAutoReconnect({
+            enabled: UI.getSetting('reconnect', false),
+            inhibited: UI.inhibitReconnect,
+            refused: UI.connectionRefused,
+            graceful: detail.serverNotice?.graceful,
+            serverAsked: serverAskedReconnect(detail),
+            superseded: detail.serverNotice?.superseded,
+            loggedOut: detail.code === CLOSE_LOGGED_OUT,
+        });
     },
 
     getReconnectRetries() {
@@ -2314,6 +2593,7 @@ const UI = {
 
     disconnectFinished(e) {
         const wasConnected = UI.connected;
+        UI.connectionQueryClosed();
 
         // This variable is ideally set when disconnection starts, but
         // when the disconnection isn't clean or if it is initiated by
@@ -2339,6 +2619,19 @@ const UI = {
             const delay = parseInt(UI.getSetting('reconnect_delay'));
             UI.reconnectCallback = setTimeout(UI.reconnect, delay);
             return;
+        } else if (UI.loggedOut) {
+            UI.updateVisualState('disconnected');
+            UI.showLoggedOut();
+        } else if (e.detail.code === CLOSE_LOGGED_OUT) {
+            UI.updateVisualState('disconnected');
+            UI.endedByLogout();
+        } else if (UI.connectionRefused) {
+            // Keep the refusal reason securityFailed() showed.
+            UI.updateVisualState('disconnected');
+        } else if (e.detail.serverNotice?.superseded) {
+            UI.updateVisualState('disconnected');
+            UI.showStatus(e.detail.serverNotice.reason ||
+                          _("Another connection took over the session"), 'warn');
         } else if (!e.detail.clean) {
             UI.updateVisualState('disconnected');
             if (wasConnected) {
@@ -2346,6 +2639,7 @@ const UI = {
                               'error');
             } else {
                 UI.showStatus(_("Failed to connect to server"), 'error');
+                UI.checkTokenAfterFailure();
             }
         } else {
             UI.updateVisualState('disconnected');
@@ -2363,7 +2657,39 @@ const UI = {
         }
     },
 
+    // A websocket the server refused at the upgrade (its token was revoked
+    // by a Log out, or expired) fails like an unreachable server: the
+    // browser does not say why. Ask the server about the token, and if it
+    // refuses it, forget it and ask for a new login instead of offering a
+    // Connect that would fail the same way.
+    async checkTokenAfterFailure() {
+        const token = UI.webAuth.token;
+        if (UI.webAuth.method !== 'jwt' || !token) {
+            return;
+        }
+        if (!await WebAuth.tokenRefused(token)) {
+            return;
+        }
+        if (UI.webAuth.token !== token || UI.connected) {
+            return;    // signed in again meanwhile
+        }
+        UI.webAuth.token = null;
+        await WebAuth.forgetCredentials('jwt');
+        // "Failed to connect" was the wrong reason, and showStatus() keeps
+        // an error already on screen: clear it first.
+        UI.hideStatus();
+        if (UI.webAuth.login) {
+            UI.showLogin(_("Your login has ended. Sign in again."));
+        } else {
+            UI.showStatus(_("Your access has ended. Open the session again from where you started it."),
+                          'error', 0x7fffffff);
+        }
+    },
+
     securityFailed(e) {
+        // The server refused this connection; reconnecting would only
+        // repeat the refusal (see app/reconnect.js).
+        UI.connectionRefused = true;
         let msg = "";
         // On security failures we might get a string with a reason
         // directly from the server. Note that we can't control if
@@ -2375,6 +2701,29 @@ const UI = {
             msg = _("New connection has been rejected");
         }
         UI.showStatus(msg, 'error');
+        UI.forgetLoginAfterRefusal(msg);
+    },
+
+    // A refused connection most often means this browser signed in as the
+    // wrong account (another one owns the session), and with nothing
+    // connected there is no Log out button. Forget the credentials here so
+    // the next attempt asks for them; see WebAuth.forgetCredentials.
+    // A token handed over by Kasm Workspaces (jwt without a login form) is
+    // kept: there is no other account to choose here.
+    async forgetLoginAfterRefusal(msg) {
+        const method = UI.webAuth.method;
+        if (method === 'jwt' && !UI.webAuth.login) {
+            return;
+        }
+        if (method === 'jwt') {
+            UI.webAuth.token = null;
+        }
+        await WebAuth.forgetCredentials(method);
+        if (method === 'jwt' && UI.webAuth.login) {
+            UI.showLogin(msg);
+        } else if (method === 'basic') {
+            UI.credentialsForgotten = true;
+        }
     },
 
     switchToImageMode(e) {
@@ -2441,9 +2790,10 @@ const UI = {
                         //apply preset mode values, but don't apply to connection
                         // apply quality preset quality level and override some settings (fps)
                         WebUtil.writeSetting('framerate', event.data.frameRate);
-                        UI.updateQuality(event.data.frameRate);
+                        UI.updateQuality(parseInt(event.data.frameRate, 10), true);
                     } else {
-                        UI.updateQuality();
+                        // The parent selected a preset: apply its default rate.
+                        UI.updateQuality(undefined, true);
                     }
                     break;
                 case 'enable_game_mode':
@@ -2979,6 +3329,7 @@ const UI = {
     recenter() {
         const monitors = UI.sortedMonitors
         UI.removeSpaces()
+        UI.removeOverlaps();
         if (!monitors.length) {
             return;
         }
@@ -3014,6 +3365,44 @@ const UI = {
                     }
                 }
                 prev = monitors[i]
+            }
+        }
+    },
+
+    // removeSpaces() only looks at the previous monitor in sorted order, so
+    // a monitor dropped onto a non-adjacent one still overlaps it. Screens
+    // must not overlap: the server composites them into one framebuffer and
+    // backends with real displays (Windows) refuse overlapping monitors.
+    // Push each monitor out of the ones before it, along the shorter axis.
+    removeOverlaps() {
+        const monitors = UI.sortedMonitors;
+        const overlaps = (a, b) =>
+            a.x < b.x + b.w && b.x < a.x + a.w &&
+            a.y < b.y + b.h && b.y < a.y + a.h;
+        for (let i = 1; i < monitors.length; i++) {
+            const a = monitors[i];
+            for (let tries = 0; tries < monitors.length * 4; tries++) {
+                const p = monitors.slice(0, i).find(b => overlaps(a, b));
+                if (!p) {
+                    break;
+                }
+                const right = p.x + p.w - a.x;
+                const left = a.x + a.w - p.x;
+                const down = p.y + p.h - a.y;
+                const up = a.y + a.h - p.y;
+                const moveX = Math.min(right, left);
+                const moveY = Math.min(down, up);
+                if (moveX < moveY) {
+                    a.x += right <= left ? right : -left;
+                } else {
+                    a.y += down <= up ? down : -up;
+                }
+            }
+            if (monitors.slice(0, i).some(b => overlaps(a, b))) {
+                // Still stuck between others: put it after the rightmost.
+                const placed = monitors.slice(0, i);
+                a.x = Math.max(...placed.map(b => b.x + b.w));
+                a.y = placed[0].y;
             }
         }
     },
@@ -3278,10 +3667,14 @@ const UI = {
  *    QUALITY
  * ------v------*/
 
-    updateQuality(fps) {
+    // fps: a frame rate the user just chose. Anything else (nothing, or the
+    // event when used as a change handler) keeps the current frame rate.
+    // presetChanged: the preset was just selected, so apply its default rate.
+    updateQuality(fps, presetChanged = false) {
         let present_mode = parseInt(UI.getSetting('video_quality'));
         let enable_qoi = false;
         const imageMode = parseInt(UI.getSetting(UI_SETTINGS.STREAM_MODE)) === encodings.pseudoEncodingStreamingModeJpegWebp;
+        const currentFps = UI.getSetting(imageMode ? 'framerate_image_mode' : 'framerate_streaming_mode');
 
         const forceFramerate = (fps) => {
             UI.forceSetting('framerate_image_mode', fps);
@@ -3307,7 +3700,7 @@ const UI = {
                 break;
             case 5: //lossless
                 enable_qoi = true;
-                fps = (fps && Number.isFinite(fps)) ? fps : FPS.MAX;
+                fps = presetFrameRate(fps, currentFps, FPS.MAX, presetChanged);
                 UI.forceSetting('dynamic_quality_min', 9);
                 UI.forceSetting('dynamic_quality_max', 9);
                 forceFramerate(fps);
@@ -3322,7 +3715,7 @@ const UI = {
                 UI.forceSetting('video_out_time', 3);
                 break;
             case 4: //extreme
-                fps = (fps && Number.isFinite(fps)) ? fps : FPS.MAX;
+                fps = presetFrameRate(fps, currentFps, FPS.MAX, presetChanged);
                 UI.forceSetting('dynamic_quality_min', 8);
                 UI.forceSetting('dynamic_quality_max', 9);
                 forceFramerate(fps);
@@ -3337,7 +3730,7 @@ const UI = {
                 UI.forceSetting('video_out_time', 3);
                 break;
             case 3: // high
-                fps = (fps && Number.isFinite(fps)) ? fps : FPS.MAX;
+                fps = presetFrameRate(fps, currentFps, FPS.MAX, presetChanged);
                 UI.forceSetting('jpeg_video_quality', 8);
                 UI.forceSetting('webp_video_quality', 8);
                 UI.forceSetting('dynamic_quality_min', 7);
@@ -3352,7 +3745,7 @@ const UI = {
                 UI.forceSetting('video_out_time', 3);
                 break;
             case 1: // low, resolution capped at 720p keeping aspect ratio
-                fps = (fps && Number.isFinite(fps)) ? fps : FPS.MIN;
+                fps = presetFrameRate(fps, currentFps, FPS.MIN, presetChanged);
                 UI.forceSetting('jpeg_video_quality', 5);
                 UI.forceSetting('webp_video_quality', 4);
                 UI.forceSetting('dynamic_quality_min', 3);
@@ -3369,7 +3762,7 @@ const UI = {
             case 2: // medium
             case 0: // static resolution, but same settings as medium
             default:
-                fps = (fps && Number.isFinite(fps)) ? fps : FPS.MIN;
+                fps = presetFrameRate(fps, currentFps, FPS.MIN, presetChanged);
                 forceFramerate(fps);
                 UI.forceSetting('jpeg_video_quality', 7);
                 UI.forceSetting('webp_video_quality', 7);
@@ -3930,6 +4323,22 @@ const UI = {
     sharedSessionUserLeft(e) {
         Log.Info('shared session user left: ' + e.detail)
         UI.sendMessage('sharedSessionUserLeft', e.detail)
+    },
+
+    // Another connection waits for this session's users to approve it.
+    connectionQueryShow(e) {
+        if (!UI.connectionQueryDialog) {
+            UI.connectionQueryDialog = new ConnectionQueryDialog(document.body,
+                (id, accept) => { if (UI.rfb) { UI.rfb.answerConnectionQuery(id, accept); } },
+                { translate: _ });
+        }
+        UI.connectionQueryDialog.show(e.detail);
+    },
+
+    connectionQueryClosed(e) {
+        if (UI.connectionQueryDialog) {
+            UI.connectionQueryDialog.close(e && e.detail ? e.detail.id : undefined);
+        }
     },
 
     //Helper to add options to dropdown.

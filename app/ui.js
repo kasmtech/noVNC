@@ -95,7 +95,8 @@ const UI = {
     reconnectPassword: null,
     // Server authentication (see webauth.js): method 'basic' or 'jwt',
     // whether the server has a login endpoint, and the current token.
-    webAuth: { method: 'basic', login: false, token: null, desktopLogout: false, desktopOs: '' },
+    // known: false while the server could not be asked (see initWebAuth).
+    webAuth: { method: 'basic', login: false, token: null, desktopLogout: false, desktopOs: '', known: false },
     // Set by Disconnect or Log out until the user signs in again (see
     // UI.logout), with what showLoggedOut() says meanwhile.
     loggedOut: false,
@@ -235,7 +236,10 @@ const UI = {
             autoconnect = false;
         }
         // Learn how the server authenticates before the first connection.
-        UI.initWebAuth().then(() => {
+        // A failure here must not stop autoconnect: connect as Basic.
+        UI.initWebAuth().catch((e) => {
+            Log.Error("Web authentication setup failed: " + e.message);
+        }).then(() => {
             if (autoconnect) {
                 UI.connect();
             }
@@ -1983,7 +1987,19 @@ const UI = {
     // picks up a token handed over in the URL fragment or kept in this tab.
     async initWebAuth() {
         const fromFragment = WebAuth.takeTokenFromFragment();
-        const info = await WebAuth.fetchAuthInfo();
+        const info = await WebAuth.queryAuthInfo();
+        UI.webAuth.known = info !== null;
+        if (!info) {
+            // Unreachable, or a server error while it restarts. Try Basic
+            // for now; a failed connection asks again
+            // (checkAuthAfterFailure). Keep a handed-over token for that:
+            // it is already gone from the address bar.
+            Log.Warn("Could not ask the server how it authenticates");
+            if (fromFragment) {
+                WebAuth.storeToken(fromFragment);
+            }
+            return;
+        }
         UI.webAuth.method = info.method;
         UI.webAuth.login = info.login;
         UI.webAuth.desktopOs = info.desktopOs;
@@ -2639,7 +2655,7 @@ const UI = {
                               'error');
             } else {
                 UI.showStatus(_("Failed to connect to server"), 'error');
-                UI.checkTokenAfterFailure();
+                UI.checkAuthAfterFailure();
             }
         } else {
             UI.updateVisualState('disconnected');
@@ -2655,6 +2671,29 @@ const UI = {
             UI.forceReconnect = false;
             UI.connect(null, UI.reconnectPassword);
         }
+    },
+
+    // A first connection failed. If the page could not ask the server how
+    // it authenticates when it loaded (UI.webAuth.known false), ask again:
+    // a server that turns out to want something other than Basic needs a
+    // reload to get the right page (a login form, or its handed-over
+    // token). Then check the token as usual.
+    async checkAuthAfterFailure() {
+        if (!UI.webAuth.known) {
+            const info = await WebAuth.queryAuthInfo();
+            if (!info || UI.rfb) {
+                return;    // still cannot ask, or connecting again meanwhile
+            }
+            if (WebAuth.authInfoDiffers(info, UI.webAuth.method, UI.webAuth.login)) {
+                Log.Warn("The server's login method is now known; reloading");
+                window.location.reload();
+                return;
+            }
+            UI.webAuth.known = true;
+            UI.webAuth.desktopOs = info.desktopOs;
+            UI.showDesktopLogout(info.desktopLogout);
+        }
+        await UI.checkTokenAfterFailure();
     },
 
     // A websocket the server refused at the upgrade (its token was revoked

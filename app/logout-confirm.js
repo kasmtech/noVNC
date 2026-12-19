@@ -4,6 +4,8 @@
  * shown for Disconnect, which leaves the desktop running.
  */
 
+import { fillTemplate } from './webutil.js';
+
 function el(tag, attrs, text) {
     const e = document.createElement(tag);
     for (const [k, v] of Object.entries(attrs || {})) {
@@ -63,12 +65,12 @@ export default class LogoutConfirmDialog {
     // ("Windows", "Linux"), or empty.
     show(os) {
         const _ = this._;
-        const desktop = os ? _("{os} desktop session").replace('{os}', os) : _("desktop session");
-        this._title.textContent = _("Log out of your {desktop}?").replace('{desktop}', desktop);
+        const desktop = os ? fillTemplate(_("{os} desktop session"), { os }) : _("desktop session");
+        this._title.textContent = fillTemplate(_("Log out of your {desktop}?"), { desktop });
         this._text.textContent =
-            _("This disconnects you and signs you out of your {desktop} on the remote computer. " +
-              "Programs open there are closed, and unsaved work is lost. " +
-              "To leave the desktop running, use Disconnect instead.").replace('{desktop}', desktop);
+            fillTemplate(_("This disconnects you and signs you out of your {desktop} on the remote computer. " +
+                           "Programs open there are closed, and unsaved work is lost. " +
+                           "To leave the desktop running, use Disconnect instead."), { desktop });
         this.root.classList.add('noVNC_open');
         // Cancel is the safe default for Enter.
         this._cancel.focus();

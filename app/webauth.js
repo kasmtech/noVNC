@@ -66,7 +66,13 @@ export function takeTokenFromFragment(loc = window.location, hist = window.histo
     let token = null;
     const rest = parts.filter((part) => {
         if (part.startsWith('jwt=')) {
-            token = decodeURIComponent(part.substring(4));
+            try {
+                token = decodeURIComponent(part.substring(4));
+            } catch (e) {
+                // Bad percent-encoding (e.g. a URL cut short): not a token,
+                // but still take it out of the address bar.
+                token = '';
+            }
             return false;
         }
         return part !== '';
@@ -113,20 +119,32 @@ export function protocolsFor(token) {
     return token ? ['binary', SUBPROTOCOL + token] : ['binary'];
 }
 
-// Asks the server how it authenticates. Servers without /api/auth/info, or
-// that cannot be asked, are treated as Basic (the browser handles that).
+const BASIC_INFO = Object.freeze({method: 'basic', login: false, desktopLogout: false, desktopOs: ''});
+
+// Asks the server how it authenticates. Resolves to null when the server
+// could not be asked: it is unreachable, answers with a server error (5xx,
+// e.g. a proxy while the server restarts) or with something that is not
+// JSON. Then nothing is known about its method. A server without
+// /api/auth/info (404), or one that wants Basic credentials for it (401),
+// is a Basic server.
 // With a token, desktopLogout is about that login: false for a view-only one.
-export async function fetchAuthInfo(fetchFn = window.fetch.bind(window), token = null) {
+export async function queryAuthInfo(fetchFn = window.fetch.bind(window), token = null) {
     try {
         const options = {cache: 'no-store', credentials: 'same-origin'};
         if (token) {
             options.headers = {Authorization: 'Bearer ' + token};
         }
         const response = await fetchFn('api/auth/info', options);
+        if (response.status >= 500) {
+            return null;
+        }
         if (!response.ok) {
-            return {method: 'basic', login: false, desktopLogout: false, desktopOs: ''};
+            return {...BASIC_INFO};
         }
         const info = await response.json();
+        if (info === null || typeof info !== 'object') {
+            return null;
+        }
         return {
             method: info.method === 'jwt' ? 'jwt' : 'basic',
             login: info.login === true,
@@ -135,17 +153,31 @@ export async function fetchAuthInfo(fetchFn = window.fetch.bind(window), token =
             desktopOs: typeof info.desktop_os === 'string' ? info.desktop_os : '',
         };
     } catch (e) {
-        return {method: 'basic', login: false, desktopLogout: false, desktopOs: ''};
+        return null;
     }
+}
+
+// queryAuthInfo(), with a server that cannot be asked treated as Basic
+// (the browser handles that).
+export async function fetchAuthInfo(fetchFn = window.fetch.bind(window), token = null) {
+    return (await queryAuthInfo(fetchFn, token)) || {...BASIC_INFO};
+}
+
+// Whether an api/auth/info answer differs from the method and login form
+// this page loaded with.
+export function authInfoDiffers(info, method, loginForm) {
+    return info.method !== method || info.login !== loginForm;
 }
 
 // Whether the server now authenticates differently from what this page
 // loaded with (an admin switched WebAuthMethod while the page was open).
 // A login form then posts to an endpoint the server no longer has, or the
 // browser's Basic prompt answers it; only a reload gets the right page.
+// False when the server cannot be asked: an unreachable server has not
+// changed its method, and reloading would lose the page's state.
 export async function authChanged(method, loginForm, fetchFn = window.fetch.bind(window)) {
-    const info = await fetchAuthInfo(fetchFn);
-    return info.method !== method || info.login !== loginForm;
+    const info = await queryAuthInfo(fetchFn);
+    return info !== null && authInfoDiffers(info, method, loginForm);
 }
 
 // Whether the server refuses this token (a Log out revoked it, it expired,

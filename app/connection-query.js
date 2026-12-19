@@ -5,6 +5,7 @@
  */
 
 import { QueryFlags } from '../core/connectionquery.js';
+import { fillTemplate } from './webutil.js';
 
 function el(tag, attrs, text) {
     const e = document.createElement(tag);
@@ -74,10 +75,12 @@ export default class ConnectionQueryDialog {
         this._request = req;
         this._deadline = this._now() + req.timeoutMs;
         const user = req.user || _("An unnamed user");
+        // The user name and address come from the connecting side: fill
+        // them in one pass, without replacement patterns.
         this._text.textContent = req.address
-            ? _("{user} ({address}) wants to connect to this session.")
-                .replace('{user}', user).replace('{address}', req.address)
-            : _("{user} wants to connect to this session.").replace('{user}', user);
+            ? fillTemplate(_("{user} ({address}) wants to connect to this session."),
+                           { user, address: req.address })
+            : fillTemplate(_("{user} wants to connect to this session."), { user });
         this._warning.hidden = !(req.flags & QueryFlags.disconnectsOthers);
         this._accept.disabled = false;
         this._reject.disabled = false;
@@ -109,8 +112,8 @@ export default class ConnectionQueryDialog {
             this._hide();
             return;
         }
-        this._countdown.textContent = this._("Rejected automatically in {seconds} s")
-            .replace('{seconds}', String(left));
+        this._countdown.textContent = fillTemplate(this._("Rejected automatically in {seconds} s"),
+                                                   { seconds: left });
     }
 
     _answer(accept) {

@@ -16,7 +16,7 @@ import { dragThreshold, supportsCursorURIs, isTouchDevice, isWindows, isMac, isI
 import { clientToElement } from './util/element.js';
 import { setCapture } from './util/events.js';
 import EventTargetMixin from './util/eventtarget.js';
-import Display, { MAX_FB_DIMENSION } from "./display.js";
+import Display, { MAX_FB_DIMENSION, MAX_DESKTOP_DIMENSION } from "./display.js";
 import Inflator from "./inflator.js";
 import Deflator from "./deflator.js";
 import Keyboard from "./input/keyboard.js";
@@ -53,6 +53,7 @@ import TightDecoder from "./decoders/tight.js";
 import TightPNGDecoder from "./decoders/tightpng.js";
 import UDPDecoder from "./decoders/udp.js";
 import {FPS, UI_SETTING_PROFILE_OPTIONS} from '../app/constants.js';
+import { readConnectionQuery, writeConnectionQueryReply } from './connectionquery.js';
 
 // How many seconds to wait for a disconnect to finish
 const DISCONNECT_TIMEOUT = 3;
@@ -935,7 +936,7 @@ export default class RFB extends EventTargetMixin {
                 for (let i = 0; i < screenPlan.screens.length; i++) {
                     for (let z = 1; z < fullPlan.screens.length; z++) {
                         if (screenPlan.screens[i].screenID === fullPlan.screens[z].screenID) {
-                            this._proxyRFBMessage('applyScreenPlan', [ fullPlan.screens[z].screenID, fullPlan.screens[z].screenIndex, screenPlan.screens[i].width, screenPlan.screens[i].height, screenPlan.screens[i].x, screenPlan.screens[i].y ]);
+                            this._proxyRFBMessage('applyScreenPlan', [ fullPlan.screens[z].screenID, fullPlan.screens[z].screenIndex, fullPlan.screens[z].width, fullPlan.screens[z].height, screenPlan.screens[i].x, screenPlan.screens[i].y ]);
                         }
                     }
                 }
@@ -1138,6 +1139,14 @@ export default class RFB extends EventTargetMixin {
         } else {
             this._proxyRFBMessage('keepAlive', []);
         }
+    }
+
+    // Answers the server's "connectionquery" event: accept or reject the
+    // connection waiting for approval. Only the primary display talks to
+    // the server; the prompt is shown there.
+    answerConnectionQuery(id, accept) {
+        if (this._rfbConnectionState !== 'connected' || !this._isPrimaryDisplay) { return; }
+        writeConnectionQueryReply(this._sock, id, !!accept);
     }
 
     focus(options = {}) {
@@ -1707,7 +1716,7 @@ export default class RFB extends EventTargetMixin {
             const candidate = this._screenSize(undefined, true);
 
             if (!this._validateDimensions(candidate.serverWidth, candidate.serverHeight)) {
-                Log.Warn("Not requesting remote resize to " + candidate.serverWidth + "x" + candidate.serverHeight + " (max " + MAX_FB_DIMENSION + ")");
+                Log.Warn("Not requesting remote resize to " + candidate.serverWidth + "x" + candidate.serverHeight + " (max " + MAX_DESKTOP_DIMENSION + ")");
                 this._display.restoreScreens(screensBefore);
 
                 return;
@@ -1745,7 +1754,15 @@ export default class RFB extends EventTargetMixin {
 
     // Gets the the size of the available screen
     _screenSize (limited, ignoreServerReported) {
-        return this._display.getScreenSize(this.videoQuality, this.forcedResolutionX, this.forcedResolutionY, this._hiDpi, limited, !this._resizeSession, this._streamMode, ignoreServerReported);
+        const size = this._display.getScreenSize(this.videoQuality, this.forcedResolutionX, this.forcedResolutionY, this._hiDpi, limited, !this._resizeSession, this._streamMode, ignoreServerReported);
+        if (this._isPrimaryDisplay) {
+            // getScreenSize moves screens off each other; a secondary keeps
+            // its own position and sends it when it re-registers, so tell it.
+            for (const s of this._display.takeMovedScreens()) {
+                this._proxyRFBMessage('applyScreenPlan', [ s.screenID, s.screenIndex, s.width, s.height, s.x, s.y ]);
+            }
+        }
+        return size;
     }
 
     _fixScrollbars() {
@@ -1967,7 +1984,7 @@ export default class RFB extends EventTargetMixin {
                         if (this._validateDimensions(size.serverWidth, size.serverHeight)) {
                             RFB.messages.setDesktopSize(this._sock, size, this._screenFlags);
                         } else {
-                            Log.Warn("Not requesting remote resize to " + size.serverWidth + "x" + size.serverHeight + " (max " + MAX_FB_DIMENSION + ")");
+                            Log.Warn("Not requesting remote resize to " + size.serverWidth + "x" + size.serverHeight + " (max " + MAX_DESKTOP_DIMENSION + ")");
                         }
                         this._sendEncodings();
                         this._updateContinuousUpdates();
@@ -3423,7 +3440,7 @@ export default class RFB extends EventTargetMixin {
         if (!this._resize(width, height)) {
             return this._fail("Server sent unsupported framebuffer size: " +
                 width + "x" + height +
-                " (max " + MAX_FB_DIMENSION + ")");
+                " (max " + MAX_DESKTOP_DIMENSION + ")");
         }
 
         if (!this._viewOnly) { this._keyboard.grab(); }
@@ -3508,6 +3525,7 @@ export default class RFB extends EventTargetMixin {
         encs.push(encodings.pseudoEncodingExtendedClipboard);
         encs.push(encodings.pseudoEncodingKasmDisconnectNotify);
         encs.push(encodings.pseudoEncodingDirectMouse);
+        encs.push(encodings.pseudoEncodingConnectionQuery);
         if (isTouchDevice)
             encs.push(encodings.pseudoEncodingTouch);
         if (this._hasWebp())
@@ -3983,6 +4001,28 @@ export default class RFB extends EventTargetMixin {
         return true;
     }
 
+    // A connection waits for approval ("connectionquery"), or a prompt
+    // was decided or withdrawn ("connectionqueryclosed").
+    _handleConnectionQuery() {
+        let msg;
+        try {
+            msg = readConnectionQuery(this._sock);
+        } catch (e) {
+            this._fail("Invalid connection query message: " + e.message);
+            return true;
+        }
+        if (!msg) {
+            return false;
+        }
+        if (msg.kind === 'request') {
+            Log.Info("Connection from " + msg.address + " (" + msg.user + ") waits for approval");
+            this.dispatchEvent(new CustomEvent("connectionquery", { detail: msg }));
+        } else {
+            this.dispatchEvent(new CustomEvent("connectionqueryclosed", { detail: msg }));
+        }
+        return true;
+    }
+
     _handleLatencyMeasurementResponse() {
         if (this._sock.rQwait("LatencyMeasurement", 7, 1))
             return false;
@@ -4145,6 +4185,9 @@ export default class RFB extends EventTargetMixin {
 
             case messages.msgTypeUserRemovedFromSession: // KASM user left a shared session
                 return this._handleUserLeft();
+
+            case messages.msgTypeConnectionQuery: // KASM approve a new connection
+                return this._handleConnectionQuery();
 
             default:
                 this._fail("Unexpected server message (type " + msgType + ")");
@@ -4418,7 +4461,12 @@ export default class RFB extends EventTargetMixin {
         }
 
         const graceful = (flags & 0x1) !== 0;
-        this._serverDisconnectNotice = { flags, reason, graceful };
+        // The server restarts and expects this client to connect again.
+        // Another connection took over the session: reconnecting would take
+        // it back, so this client stays disconnected.
+        const superseded = (flags & 0x4) !== 0;
+        const reconnect = !graceful && !superseded && (flags & 0x2) !== 0;
+        this._serverDisconnectNotice = { flags, reason, graceful, reconnect, superseded };
 
         if (reason !== null) {
             this._disconnectReason = reason;
@@ -4783,6 +4831,11 @@ export default class RFB extends EventTargetMixin {
                     this._resizeSession = false;
                     this._clipViewport = false;
                     this._scaleViewport = false;
+                    // The fields are set directly, not through their
+                    // setters, so flag the change: otherwise the display
+                    // keeps the scale it was given for the requested size
+                    // and draws the unchanged framebuffer stretched.
+                    this._pendingApplyResolutionChange = true;
                     this.updateConnectionSettings();
                     break;
                 case 2:
@@ -4840,14 +4893,14 @@ export default class RFB extends EventTargetMixin {
     }
 
     _validateDimensions(width, height) {
-        return width > 0 && width <= MAX_FB_DIMENSION &&
-            height > 0 && height <= MAX_FB_DIMENSION;
+        return width > 0 && width <= MAX_DESKTOP_DIMENSION &&
+            height > 0 && height <= MAX_DESKTOP_DIMENSION;
     }
 
     _resize(width, height) {
         if (!this._validateDimensions(width, height)) {
             Log.Warn("Rejecting resize to " + width + "x" + height +
-                " (max " + MAX_FB_DIMENSION + ")");
+                " (max " + MAX_DESKTOP_DIMENSION + ")");
             return false;
         }
 

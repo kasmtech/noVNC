@@ -18,10 +18,18 @@ import {Canvas2DRenderer} from "./renderers/Canvas2DRenderer";
 import {WebGLRenderer} from "./renderers/WebGLRenderer";
 import { perfLogger } from './util/performance-logger.js';
 
+// Largest size of one screen (each screen has its own canvas).
 export const MAX_FB_DIMENSION = 8192;
+// Largest size of the whole remote desktop, the bounding box of every screen.
+// Screens sit side by side in it, so it can exceed one canvas (3 x 3840 = 11520).
+export const MAX_DESKTOP_DIMENSION = 16384;
 
 export function clampDimension(value) {
     return Math.min(Math.max(0, Math.floor(value)), MAX_FB_DIMENSION);
+}
+
+export function clampDesktopDimension(value) {
+    return Math.min(Math.max(0, Math.floor(value)), MAX_DESKTOP_DIMENSION);
 }
 
 export default class Display {
@@ -371,6 +379,7 @@ export default class Display {
         this._screens[i].serverHeight = height;
         this._screens[i].scale = Math.min(clientServerRatioH, clientServerRatioW);
 
+        this._removeScreenOverlaps();
 
         for (i = 0; i < this._screens.length; i++) {
             this._screens[i].x2 = this._screens[i].x + this._screens[i].serverWidth;
@@ -384,9 +393,62 @@ export default class Display {
         return data;
     }
 
+    // A screen that grows (the primary window resized, a secondary
+    // re-registered) can end up over its neighbours. Screens must not
+    // overlap: the server composites them into one framebuffer, and backends
+    // with real displays (Windows) refuse overlapping monitors. Push each
+    // screen right or down out of the ones before it, whichever is the
+    // shorter move, so the user's arrangement is kept where possible.
+    // Returns the screens that moved.
+    _removeScreenOverlaps() {
+        const moved = [];
+        const overlaps = (a, b) =>
+            a.x < b.x + b.serverWidth && b.x < a.x + a.serverWidth &&
+            a.y < b.y + b.serverHeight && b.y < a.y + a.serverHeight;
+        for (let i = 1; i < this._screens.length; i++) {
+            const a = this._screens[i];
+            const before = this._screens.slice(0, i);
+            const x = a.x, y = a.y;
+            for (let tries = 0; tries < this._screens.length * 2; tries++) {
+                const b = before.find(s => overlaps(a, s));
+                if (!b) {
+                    break;
+                }
+                const right = b.x + b.serverWidth - a.x;
+                const down = b.y + b.serverHeight - a.y;
+                if (right <= down) {
+                    a.x += right;
+                } else {
+                    a.y += down;
+                }
+            }
+            if (before.some(s => overlaps(a, s))) {
+                a.x = Math.max(...before.map(s => s.x + s.serverWidth));
+                a.y = 0;
+            }
+            if (a.x !== x || a.y !== y) {
+                a.x2 = a.x + a.serverWidth;
+                a.y2 = a.y + a.serverHeight;
+                moved.push(a);
+            }
+        }
+        this._movedScreens = moved;
+        return moved;
+    }
+
+    // Screens moved by the last getScreenSize(), for the caller to tell
+    // their windows (they re-register with their own position).
+    takeMovedScreens() {
+        const moved = this._movedScreens || [];
+        this._movedScreens = [];
+        return moved;
+    }
+
     snapshotScreens() {
         return this._screens.map(screen => ({
             screenID: screen.screenID,
+            x: screen.x,
+            y: screen.y,
             width: screen.width,
             height: screen.height,
             serverWidth: screen.serverWidth,
@@ -431,15 +493,19 @@ export default class Display {
     }
 
     applyScreenPlan(screenPlan) {
-        //check all screens for any changes, but only apply changes to primary screen, secondary screens will individually be updated and report back with their new settings
+        //check all screens for any changes. Secondary screens are also told and report back with their new settings,
+        //but their positions are recorded here at once: until they report back, overlap removal in getScreenSize()
+        //would otherwise see the new primary position next to stale secondary positions and undo the plan.
         let changes = false;
         for (let i = 0; i < screenPlan.screens.length; i++) {
             for (let z = 0; z < this._screens.length; z++) {
                 if (screenPlan.screens[i].screenID === this._screens[z].screenID) {
                     if (this._screens[z].x !== screenPlan.screens[i].x || this._screens[z].y !== screenPlan.screens[i].y) {
-                        if (z == 0) {
-                            this._screens[z].x = screenPlan.screens[i].x;
-                            this._screens[z].y = screenPlan.screens[i].y;
+                        this._screens[z].x = screenPlan.screens[i].x;
+                        this._screens[z].y = screenPlan.screens[i].y;
+                        if (z > 0) {
+                            this._screens[z].x2 = this._screens[z].x + this._screens[z].serverWidth;
+                            this._screens[z].y2 = this._screens[z].y + this._screens[z].serverHeight;
                         }
                         changes = true;
                     }
@@ -688,8 +754,8 @@ export default class Display {
     }
 
     resize(width, height) {
-        width = clampDimension(width);
-        height = clampDimension(height);
+        width = clampDesktopDimension(width);
+        height = clampDesktopDimension(height);
 
         this._fbWidth = width;
         this._fbHeight = height;
@@ -1805,8 +1871,12 @@ export default class Display {
             for (let i = 0; i < this._screens.length; i++) {
                 let screen = this._screens[i];
 
+                // x2/y2 and rect.x + rect.width are exclusive edges. A rect belongs
+                // to a screen only when it overlaps on both axes; a rect that shares
+                // a row band with a screen but lies beside it does not.
                 if (
-                    !((rect.x > screen.x2 || screen.x > (rect.x + rect.width)) && (rect.y > screen.y2 || screen.y > (rect.y + rect.height)))
+                    rect.x < screen.x2 && screen.x < (rect.x + rect.width) &&
+                    rect.y < screen.y2 && screen.y < (rect.y + rect.height)
                 ) {
                     let screenPosition = {
                         x: 0 - (screen.x - rect.x), //rect.x - screen.x,

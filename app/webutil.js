@@ -8,6 +8,15 @@
 
 import { initLogging as mainInitLogging } from '../core/util/logging.js';
 
+// Fills "{name}" placeholders in a (translated) text in one pass. Values
+// are inserted as they are: "$&" or a "{name}" inside a value, such as a
+// user name chosen by whoever connects, is not expanded. String.replace
+// with a string replacement would do both. Unknown names stay as written.
+export function fillTemplate(template, values) {
+    return template.replace(/\{(\w+)\}/g, (match, name) =>
+        (Object.prototype.hasOwnProperty.call(values, name) ? String(values[name]) : match));
+}
+
 // init log level reading the logging HTTP param
 export function initLogging(level) {
     "use strict";

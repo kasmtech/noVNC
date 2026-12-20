@@ -632,8 +632,17 @@
                 <div class="noVNC_button_div noVNC_hide_on_disconnect" >
                     <input type="image" alt="Disconnect" data-control-panel-src="disconnect"
                         id="noVNC_disconnect_button" class="noVNC_button"
-                        title="Disconnect">
+                        title="Disconnect and clear your credentials; the desktop session keeps running">
                     Disconnect
+                </div>
+
+                <!-- Log out: also signs out of the desktop session; shown
+                     only when the server can (api/auth/info desktop_logout) -->
+                <div class="noVNC_button_div noVNC_hide_on_disconnect noVNC_hidden" id="noVNC_logout_button_div">
+                    <input type="image" alt="Log out" data-control-panel-src="power"
+                        id="noVNC_logout_button" class="noVNC_button"
+                        title="Log out of the desktop session">
+                    Log out
                 </div>
 
                 <!-- Connection Controls -->
@@ -682,6 +691,26 @@
               <button id="noVNC_close_displays">Done</button>
             </div>
           </div>
+    </div>
+
+    <!-- Sign-in form, for servers that issue their own tokens (webauth.js) -->
+    <div id="noVNC_login_dlg" class="noVNC_center">
+        <form id="noVNC_login_form" autocomplete="on">
+            <div class="noVNC_login_title">Sign in</div>
+            <label for="noVNC_login_username">User name</label>
+            <input id="noVNC_login_username" name="username" type="text"
+                   autocomplete="username" autocapitalize="off" spellcheck="false">
+            <label for="noVNC_login_password">Password</label>
+            <input id="noVNC_login_password" name="password" type="password"
+                   autocomplete="current-password">
+            <div id="noVNC_login_otp_group" hidden>
+                <label for="noVNC_login_otp">One-time code</label>
+                <input id="noVNC_login_otp" name="otp" type="text" inputmode="numeric"
+                       autocomplete="one-time-code" autocapitalize="off" spellcheck="false">
+            </div>
+            <div id="noVNC_login_error" role="alert" aria-live="polite"></div>
+            <input id="noVNC_login_button" type="submit" value="Sign in" class="noVNC_submit">
+        </form>
     </div>
 
     <!-- Connect button -->

@@ -1,5 +1,6 @@
 import * as Log from "../../core/util/logging.js";
 import * as WebUtil from "../../app/webutil.js";
+import SmartcardPagePort from "./smartcard-port.js";
 
 // utilities
 const toHex = (data) => {
@@ -77,6 +78,10 @@ const KASM_SMARTCARD_EXTENSION_ID = "cjkohjfgidilbllbjkdhpoeonjanpomo";
 const STALE_SESSION_ERRORS = new Set(["0x8010001d", "0x8010001e", "0x80100003"]);
 const isStaleSessionError = (error) => STALE_SESSION_ERRORS.has(String(error?.message).toLowerCase());
 
+// Both outlive a relay: a session that reconnects starts a new one in the same page
+const pagePort = new SmartcardPagePort(KASM_SMARTCARD_EXTENSION_ID);
+let previousSession = null;
+
 class SmartcardSession {
   constructor() {
     this.context = null;
@@ -151,6 +156,21 @@ class SmartcardSession {
     this.activeProtocol = null;
     this.lastTransmitAt = null;
     this.lastRefreshAt = null;
+  }
+
+  // Gives back what a replaced relay left open. The extension may have retired the handles
+  // already, so failures are ignored.
+  async release() {
+    const { context, cardHandle } = this;
+    this.invalidate();
+
+    if (cardHandle) {
+      await this._disconnect(context, cardHandle).catch(() => {});
+    }
+
+    if (context) {
+      await this._releaseContext(context).catch(() => {});
+    }
   }
 
   async powerOn() {
@@ -296,10 +316,19 @@ export default async (rfb) => {
     rfb.sendUnixRelayData("smartcard", packet);
   };
 
+  pagePort.open();
+  rfb.addEventListener("disconnect", () => pagePort.closeAfterGrace());
+
   const clientSession = new SmartcardSession();
+  // not awaited: the new relay must not wait on the old one's handles
+  previousSession?.release();
+  previousSession = clientSession;
+
   await clientSession.refresh();
 
   rfb.subscribeUnixRelay("smartcard", async (data) => {
+    pagePort.open();
+
     try {
       const { command, payload } = parseRelayPacket(data);
       Log.Debug(`smartcard.request: command=${commandToString(command)}, payloadLen=${payload.length}`);

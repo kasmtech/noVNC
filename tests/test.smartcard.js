@@ -25,6 +25,8 @@ describe('Smartcard relay', function () {
     let failures;
     let handler;
     let responses;
+    let messages;
+    let listeners;
 
     // Stands in for the smartcard extension. Restarting the PC/SC service retires every
     // handle it had given out: the first request on one fails with SCARD_E_NO_SERVICE and the
@@ -32,6 +34,7 @@ describe('Smartcard relay', function () {
     const sendMessage = (extensionId, message, callback) => {
         const args = message.args.split(",");
         calls.push(message.type);
+        messages.push([message.type, ...args]);
         const reply = (result) => setTimeout(() => callback({ status: result[0] === OK ? "success" : "error", result }), 0);
 
         const forced = failures[message.type];
@@ -84,6 +87,21 @@ describe('Smartcard relay', function () {
         return responses[responses.length - 1];
     };
 
+    const startRelay = () => {
+        listeners = {};
+        return initializeSmartcardRelay({
+            sendUnixRelayData: (name, data) => responses.push({ command: data[0], payload: data.slice(3) }),
+            subscribeUnixRelay: (name, callback) => { handler = callback; },
+            addEventListener: (type, listener) => { listeners[type] = listener; },
+        });
+    };
+
+    // lets the fake extension answer everything that was sent without being awaited
+    const settle = () => new Promise(resolve => setTimeout(resolve, 20));
+
+    // the context and card the relay under test has connected on
+    const openHandles = () => messages.find(([type]) => type === "transmit").slice(1, 3);
+
     beforeEach(async function () {
         originalRuntime = window.chrome.runtime;
         calls = [];
@@ -93,12 +111,10 @@ describe('Smartcard relay', function () {
         valid.reportedLoss = false;
         failures = {};
         responses = [];
+        messages = [];
         window.chrome.runtime = { sendMessage, lastError: undefined };
 
-        await initializeSmartcardRelay({
-            sendUnixRelayData: (name, data) => responses.push({ command: data[0], payload: data.slice(3) }),
-            subscribeUnixRelay: (name, callback) => { handler = callback; },
-        });
+        await startRelay();
     });
 
     afterEach(function () {
@@ -155,5 +171,67 @@ describe('Smartcard relay', function () {
         const response = await send(REQUEST_STATUS);
         expect(response.command).to.equal(RESPONSE_ACK);
         expect(calls).to.include("get_status_change");
+    });
+
+    it('should release the old handles when the session reconnects', async function () {
+        await send(REQUEST_TRANSMIT, [0x00]);
+        const [context, card] = openHandles();
+
+        listeners.disconnect();
+        messages.length = 0;
+        await startRelay();
+        await settle();
+
+        expect(messages).to.deep.include(["disconnect", context, card, "0"]);
+        expect(messages).to.deep.include(["release_context", context]);
+        expect((await send(REQUEST_TRANSMIT, [0x00])).command).to.equal(RESPONSE_ACK);
+    });
+
+    it('should release the old context even if disconnecting the old card fails', async function () {
+        await send(REQUEST_TRANSMIT, [0x00]);
+        const [context] = openHandles();
+
+        listeners.disconnect();
+        messages.length = 0;
+        failures.disconnect = INVALID_HANDLE;
+        await startRelay();
+        await settle();
+
+        expect(messages).to.deep.include(["release_context", context]);
+        expect((await send(REQUEST_TRANSMIT, [0x00])).command).to.equal(RESPONSE_ACK);
+    });
+
+    it('should hold a page port open until the session has been gone for 10 seconds', async function () {
+        const port = { disconnect: sinon.spy(), onDisconnect: { addListener: () => {} } };
+        const connect = sinon.spy(() => port);
+        window.chrome.runtime.connect = connect;
+
+        // opened by a request, then left open by the next relay
+        await send(REQUEST_STATUS);
+        await startRelay();
+        expect(connect).to.have.been.calledOnce;
+        expect(connect).to.have.been.calledWith(sinon.match.string, { name: "kasm-smartcard-page" });
+
+        const clock = sinon.useFakeTimers();
+        try {
+            listeners.disconnect();
+            clock.tick(10000);
+        } finally {
+            clock.restore();
+        }
+        expect(port.disconnect).to.have.been.calledOnce;
+
+        // and opened again by a relay that starts
+        await startRelay();
+        expect(connect).to.have.been.calledTwice;
+
+        // closed again so that the next test starts without a port
+        const cleanup = sinon.useFakeTimers();
+        try {
+            listeners.disconnect();
+            cleanup.tick(10000);
+        } finally {
+            cleanup.restore();
+        }
     });
 });

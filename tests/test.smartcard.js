@@ -6,6 +6,7 @@ describe('Smartcard relay', function () {
     "use strict";
 
     const REQUEST_STATUS = 0x01;
+    const REQUEST_POWER_OFF = 0x03;
     const REQUEST_TRANSMIT = 0x05;
     const RESPONSE_ACK = 0x80;
     const RESPONSE_ERROR = 0x81;
@@ -14,6 +15,10 @@ describe('Smartcard relay', function () {
     const NO_SERVICE = "0x8010001d";
     const INVALID_HANDLE = "0x80100003";
     const SHARING_VIOLATION = "0x8010000b";
+    const SERVICE_STOPPED = "0x8010001e";
+    const UNPOWERED_CARD = "0x80100067";
+    const RESET_CARD = "0x80100068";
+    const REMOVED_CARD = "0x80100069";
 
     const packet = (command, payload = []) => Uint8Array.from([command, payload.length >> 8, payload.length & 0xff, ...payload]);
 
@@ -23,6 +28,7 @@ describe('Smartcard relay', function () {
     let nextHandle;
     let valid;
     let failures;
+    let held;
     let handler;
     let responses;
     let messages;
@@ -35,7 +41,15 @@ describe('Smartcard relay', function () {
         const args = message.args.split(",");
         calls.push(message.type);
         messages.push([message.type, ...args]);
-        const reply = (result) => setTimeout(() => callback({ status: result[0] === OK ? "success" : "error", result }), 0);
+        // a test that holds a message type answers it by hand, optionally with an error
+        const reply = (result) => {
+            const deliver = (error) => {
+                const sent = error ? [error] : result;
+                setTimeout(() => callback({ status: sent[0] === OK ? "success" : "error", result: sent }), 0);
+            };
+            if (held[message.type]) held[message.type].push(deliver);
+            else deliver();
+        };
 
         const forced = failures[message.type];
         if (forced) {
@@ -110,6 +124,7 @@ describe('Smartcard relay', function () {
         valid = new Set();
         valid.reportedLoss = false;
         failures = {};
+        held = {};
         responses = [];
         messages = [];
         window.chrome.runtime = { sendMessage, lastError: undefined };
@@ -171,6 +186,154 @@ describe('Smartcard relay', function () {
         const response = await send(REQUEST_STATUS);
         expect(response.command).to.equal(RESPONSE_ACK);
         expect(calls).to.include("get_status_change");
+    });
+
+    [NO_SERVICE, SERVICE_STOPPED, INVALID_HANDLE].forEach((code) => {
+        it(`should establish a new context and card after ${code}`, async function () {
+            await send(REQUEST_TRANSMIT, [0x00]);
+            failures.transmit = code;
+            expect((await send(REQUEST_TRANSMIT, [0x00])).command).to.equal(RESPONSE_ERROR);
+
+            calls.length = 0;
+            expect((await send(REQUEST_TRANSMIT, [0x00])).command).to.equal(RESPONSE_ACK);
+            expect(calls).to.include.members(["establish_context", "connect"]);
+        });
+    });
+
+    [UNPOWERED_CARD, RESET_CARD, REMOVED_CARD].forEach((code) => {
+        it(`should reconnect the card on the same context after ${code}`, async function () {
+            await send(REQUEST_TRANSMIT, [0x00]);
+            const [context, card] = openHandles();
+            failures.transmit = code;
+            messages.length = 0;
+
+            const response = await send(REQUEST_TRANSMIT, [0x00]);
+            expect(response.command).to.equal(RESPONSE_ERROR);
+            expect(new TextDecoder().decode(response.payload)).to.equal(code);
+            expect(messages).to.deep.include(["disconnect", context, card, "0"]);
+
+            calls.length = 0;
+            messages.length = 0;
+            expect((await send(REQUEST_TRANSMIT, [0x00])).command).to.equal(RESPONSE_ACK);
+            expect(calls).to.include("connect");
+            expect(calls).to.not.include("establish_context");
+            const [newContext, newCard] = openHandles();
+            expect(newContext).to.equal(context);
+            expect(newCard).to.not.equal(card);
+        });
+    });
+
+    it('should reply and drop the card without waiting for its disconnect', async function () {
+        await send(REQUEST_TRANSMIT, [0x00]);
+        held.disconnect = [];
+        failures.transmit = RESET_CARD;
+        expect((await send(REQUEST_TRANSMIT, [0x00])).command).to.equal(RESPONSE_ERROR);
+        expect(held.disconnect).to.have.lengthOf(1);
+
+        calls.length = 0;
+        expect((await send(REQUEST_TRANSMIT, [0x00])).command).to.equal(RESPONSE_ACK);
+        expect(calls).to.include("connect");
+    });
+
+    it('should ignore a failure to disconnect a reset card', async function () {
+        await send(REQUEST_TRANSMIT, [0x00]);
+        failures.transmit = RESET_CARD;
+        failures.disconnect = INVALID_HANDLE;
+        await send(REQUEST_TRANSMIT, [0x00]);
+        await settle();
+
+        calls.length = 0;
+        expect((await send(REQUEST_TRANSMIT, [0x00])).command).to.equal(RESPONSE_ACK);
+        expect(calls).to.not.include("establish_context");
+    });
+
+    [RESET_CARD, INVALID_HANDLE].forEach((code) => {
+        it(`should keep a new card when an older request fails late with ${code}`, async function () {
+            await send(REQUEST_TRANSMIT, [0x00]);
+            held.transmit = [];
+            const first = handler(packet(REQUEST_TRANSMIT, [0x01]));
+            const older = handler(packet(REQUEST_TRANSMIT, [0x02]));
+            await settle();
+            const [failFirst, failOlder] = held.transmit;
+            delete held.transmit;
+
+            failFirst(RESET_CARD);
+            await first;
+            // connects the card again
+            await send(REQUEST_TRANSMIT, [0x03]);
+            failOlder(code);
+            await older;
+
+            calls.length = 0;
+            expect((await send(REQUEST_TRANSMIT, [0x00])).command).to.equal(RESPONSE_ACK);
+            expect(calls).to.not.include("establish_context");
+            expect(calls).to.not.include("connect");
+        });
+    });
+
+    [REMOVED_CARD, INVALID_HANDLE].forEach((code) => {
+        it(`should keep a new card when an older connect fails late with ${code}`, async function () {
+            await send(REQUEST_TRANSMIT, [0x00]);
+            failures.transmit = RESET_CARD;
+            await send(REQUEST_TRANSMIT, [0x00]);
+
+            held.connect = [];
+            const older = handler(packet(REQUEST_TRANSMIT, [0x01]));
+            const newer = handler(packet(REQUEST_TRANSMIT, [0x02]));
+            await settle();
+            const [failOlder, connectNewer] = held.connect;
+            delete held.connect;
+            connectNewer();
+            await newer;
+            failOlder(code);
+            await older;
+
+            calls.length = 0;
+            expect((await send(REQUEST_TRANSMIT, [0x00])).command).to.equal(RESPONSE_ACK);
+            expect(calls).to.not.include("establish_context");
+            expect(calls).to.not.include("connect");
+        });
+    });
+
+    it('should finish an exchange on the card it started on', async function () {
+        await send(REQUEST_TRANSMIT, [0x00]);
+        const [context, card] = openHandles();
+        held["begin_transaction"] = [];
+        const older = handler(packet(REQUEST_TRANSMIT, [0x01]));
+        await settle();
+        const [resume] = held["begin_transaction"];
+        delete held["begin_transaction"];
+        failures.transmit = RESET_CARD;
+        await send(REQUEST_TRANSMIT, [0x02]);
+
+        messages.length = 0;
+        resume();
+        await older;
+        expect(openHandles()).to.deep.equal([context, card]);
+        expect(messages).to.deep.include(["end_transaction", context, card, "0"]);
+    });
+
+    it('should query the reader on the next status request after the card is removed', async function () {
+        await send(REQUEST_TRANSMIT, [0x00]);
+        // a transmit that works leaves the status cache in place
+        failures["end_transaction"] = REMOVED_CARD;
+        expect((await send(REQUEST_TRANSMIT, [0x00])).command).to.equal(RESPONSE_ERROR);
+
+        calls.length = 0;
+        await send(REQUEST_STATUS);
+        expect(calls).to.include("get_status_change");
+    });
+
+    it('should release the context on power off after the card was reset', async function () {
+        await send(REQUEST_TRANSMIT, [0x00]);
+        const [context] = openHandles();
+        failures.transmit = RESET_CARD;
+        await send(REQUEST_TRANSMIT, [0x00]);
+        await settle();
+
+        messages.length = 0;
+        expect((await send(REQUEST_POWER_OFF)).command).to.equal(RESPONSE_ACK);
+        expect(messages).to.deep.include(["release_context", context]);
     });
 
     it('should release the old handles when the session reconnects', async function () {

@@ -29,6 +29,7 @@ describe('Smartcard relay', function () {
     let valid;
     let failures;
     let held;
+    let cardResponse;
     let handler;
     let responses;
     let messages;
@@ -84,7 +85,7 @@ describe('Smartcard relay', function () {
             case "get_status_change":
                 return reply([OK, "1", "0x00000000", "0x00000022", "3B00"]);
             case "transmit":
-                return reply([OK, args[0], args[1], "2", "9000"]);
+                return reply([OK, args[0], args[1], "2", cardResponse]);
             default:
                 return reply([OK]);
         }
@@ -125,6 +126,7 @@ describe('Smartcard relay', function () {
         valid.reportedLoss = false;
         failures = {};
         held = {};
+        cardResponse = "9000";
         responses = [];
         messages = [];
         window.chrome.runtime = { sendMessage, lastError: undefined };
@@ -334,6 +336,17 @@ describe('Smartcard relay', function () {
         messages.length = 0;
         expect((await send(REQUEST_POWER_OFF)).command).to.equal(RESPONSE_ACK);
         expect(messages).to.deep.include(["release_context", context]);
+    });
+
+    it('should report the length of invalid card data, not the data', async function () {
+        cardResponse = "not-hex-data";
+
+        const response = await send(REQUEST_TRANSMIT, [0x00]);
+        const text = new TextDecoder().decode(response.payload);
+
+        expect(response.command).to.equal(RESPONSE_ERROR);
+        expect(text).to.equal("invalid_hex_string: length 12");
+        expect(text).to.not.include(cardResponse);
     });
 
     it('should release the old handles when the session reconnects', async function () {

@@ -12,7 +12,7 @@ const toHex = (data) => {
 
 const fromHex = (data = "") => {
   if (data.length === 0) return new Uint8Array(0);
-  if (!/^[0-9a-fA-F]*$/.test(data)) throw new Error(`invalid_hex_string: ${data}`);
+  if (!/^[0-9a-fA-F]*$/.test(data)) throw new Error(`invalid_hex_string: length ${data.length}`);
   return new Uint8Array(data.match(/.{1,2}/g).map((b) => parseInt(b, 16)));
 };
 

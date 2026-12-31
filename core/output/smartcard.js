@@ -1,5 +1,6 @@
 import * as Log from "../../core/util/logging.js";
 import * as WebUtil from "../../app/webutil.js";
+import SmartcardPagePort from "./smartcard-port.js";
 
 // utilities
 const toHex = (data) => {
@@ -11,7 +12,7 @@ const toHex = (data) => {
 
 const fromHex = (data = "") => {
   if (data.length === 0) return new Uint8Array(0);
-  if (!/^[0-9a-fA-F]*$/.test(data)) throw new Error(`invalid_hex_string: ${data}`);
+  if (!/^[0-9a-fA-F]*$/.test(data)) throw new Error(`invalid_hex_string: length ${data.length}`);
   return new Uint8Array(data.match(/.{1,2}/g).map((b) => parseInt(b, 16)));
 };
 
@@ -70,6 +71,21 @@ const parseRelayPacket = (data) => {
 };
 
 const KASM_SMARTCARD_EXTENSION_ID = "cjkohjfgidilbllbjkdhpoeonjanpomo";
+
+// Errors the extension returns when the PC/SC service went away or restarted, which retires
+// every context and card handle it had given out: SCARD_E_NO_SERVICE, SCARD_E_SERVICE_STOPPED
+// and SCARD_E_INVALID_HANDLE.
+const STALE_SESSION_ERRORS = new Set(["0x8010001d", "0x8010001e", "0x80100003"]);
+const isStaleSessionError = (error) => STALE_SESSION_ERRORS.has(String(error?.message).toLowerCase());
+
+// Errors that retire only the card handle, the context stays good: SCARD_W_UNPOWERED_CARD,
+// SCARD_W_RESET_CARD and SCARD_W_REMOVED_CARD.
+const LOST_CARD_ERRORS = new Set(["0x80100067", "0x80100068", "0x80100069"]);
+const isLostCardError = (error) => LOST_CARD_ERRORS.has(String(error?.message).toLowerCase());
+
+// Both outlive a relay: a session that reconnects starts a new one in the same page
+const pagePort = new SmartcardPagePort(KASM_SMARTCARD_EXTENSION_ID);
+let previousSession = null;
 
 class SmartcardSession {
   constructor() {
@@ -136,6 +152,60 @@ class SmartcardSession {
     }
   }
 
+  // Forgets the context and card without releasing them: the extension has already retired
+  // them, and releasing a retired handle only fails. The next power on or transmit connects
+  // again on new ones, and the next status request queries the reader afresh.
+  invalidate() {
+    this.context = null;
+    this.cardHandle = null;
+    this.activeProtocol = null;
+    this.lastTransmitAt = null;
+    this.lastRefreshAt = null;
+  }
+
+  // Drops what a failed request's error shows to be dead. usedCardHandle is the card that
+  // request ran on, null if it got none.
+  recover(error, usedCardHandle) {
+    // The session has since given up that card or connected another: the error is out of date
+    if (usedCardHandle !== this.cardHandle) return;
+
+    if (isStaleSessionError(error)) {
+      this.invalidate();
+    } else if (isLostCardError(error)) {
+      this.dropCard();
+    }
+  }
+
+  // Forgets a powered off, reset or removed card, so the next power on or transmit connects to it again
+  dropCard() {
+    const { context, cardHandle } = this;
+    this.cardHandle = null;
+    this.activeProtocol = null;
+    // so that the next status request asks the reader instead of answering from before
+    this.lastTransmitAt = null;
+    this.lastRefreshAt = null;
+
+    // not awaited: the error reply must not wait on it
+    if (cardHandle) {
+      this._disconnect(context, cardHandle).catch(() => {});
+    }
+  }
+
+  // Gives back what a replaced relay left open. The extension may have retired the handles
+  // already, so failures are ignored.
+  async release() {
+    const { context, cardHandle } = this;
+    this.invalidate();
+
+    if (cardHandle) {
+      await this._disconnect(context, cardHandle).catch(() => {});
+    }
+
+    if (context) {
+      await this._releaseContext(context).catch(() => {});
+    }
+  }
+
   async powerOn() {
     this.context = this.context || (await this._establishContext());
 
@@ -149,6 +219,10 @@ class SmartcardSession {
   async powerOff() {
     if (this.context && this.cardHandle) {
       await this._disconnect(this.context, this.cardHandle);
+    }
+
+    // a reset or removed card leaves a context without a card
+    if (this.context) {
       await this._releaseContext(this.context);
     }
 
@@ -159,18 +233,31 @@ class SmartcardSession {
   }
 
   async transmit(apdu) {
+    // one card for the whole exchange, even if another request drops or replaces it meanwhile
+    const { context, cardHandle, activeProtocol } = this;
+
     try {
-      await this._beginTransaction();
+      await this._beginTransaction(context, cardHandle);
     } catch (error) {}
+
+    let transmitFailed = false;
 
     try {
       this.lastTransmitAt = Date.now();
-      return await this._transmit(apdu);
+      return await this._transmit(context, cardHandle, activeProtocol, apdu);
     } catch (error) {
+      transmitFailed = true;
       this.lastTransmitAt = null;
       throw error;
     } finally {
-      await this._endTransaction();
+      try {
+        await this._endTransaction(context, cardHandle);
+      } catch (error) {
+        // A failed transmit is what the caller needs to hear about, not the cleanup after it.
+        if (!transmitFailed) {
+          throw error;
+        }
+      }
     }
   }
 
@@ -214,18 +301,18 @@ class SmartcardSession {
     return await this._callExtension("disconnect", context, cardHandle, 0).then(([status]) => status);
   }
 
-  async _beginTransaction() {
-    return await this._callExtension("begin_transaction", this.context, this.cardHandle).then(([status]) => status);
+  async _beginTransaction(context, cardHandle) {
+    return await this._callExtension("begin_transaction", context, cardHandle).then(([status]) => status);
   }
 
-  async _transmit(apdu) {
-    return await this._callExtension("transmit", this.context, this.cardHandle, this.activeProtocol, toHex(apdu)).then(
+  async _transmit(context, cardHandle, activeProtocol, apdu) {
+    return await this._callExtension("transmit", context, cardHandle, activeProtocol, toHex(apdu)).then(
       ([status, context, card, protocol, response]) => fromHex(response)
     );
   }
 
-  async _endTransaction(disposition = 0) {
-    return await this._callExtension("end_transaction", this.context, this.cardHandle, disposition).then(
+  async _endTransaction(context, cardHandle, disposition = 0) {
+    return await this._callExtension("end_transaction", context, cardHandle, disposition).then(
       ([status]) => status
     );
   }
@@ -269,10 +356,21 @@ export default async (rfb) => {
     rfb.sendUnixRelayData("smartcard", packet);
   };
 
+  pagePort.open();
+  rfb.addEventListener("disconnect", () => pagePort.closeAfterGrace());
+
   const clientSession = new SmartcardSession();
+  // not awaited: the new relay must not wait on the old one's handles
+  previousSession?.release();
+  previousSession = clientSession;
+
   await clientSession.refresh();
 
   rfb.subscribeUnixRelay("smartcard", async (data) => {
+    pagePort.open();
+    // the card this request runs on, if any
+    let cardHandle = null;
+
     try {
       const { command, payload } = parseRelayPacket(data);
       Log.Debug(`smartcard.request: command=${commandToString(command)}, payloadLen=${payload.length}`);
@@ -293,6 +391,7 @@ export default async (rfb) => {
           break;
 
         case REQUEST_POWER_OFF:
+          cardHandle = clientSession.cardHandle;
           await clientSession.powerOff();
           sendSmartcardResponse(RESPONSE_ACK);
           break;
@@ -303,6 +402,7 @@ export default async (rfb) => {
 
         case REQUEST_TRANSMIT:
           await clientSession.powerOn();
+          cardHandle = clientSession.cardHandle;
           const response = await clientSession.transmit(payload);
           sendSmartcardResponse(RESPONSE_ACK, response);
           break;
@@ -311,6 +411,10 @@ export default async (rfb) => {
           throw new Error(`Unknown binary command: 0x${command.toString(16)}`);
       }
     } catch (error) {
+      // Keeping a dead context or card would fail every request from here on, until the
+      // reader is unplugged (the status poll then clears them).
+      clientSession.recover(error, cardHandle);
+
       Log.Error(`Failed to process command: ${error.message}`);
       sendSmartcardResponse(RESPONSE_ERROR, new TextEncoder().encode(error.message));
     }

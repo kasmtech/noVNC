@@ -14,7 +14,12 @@ import { encodings } from '../encodings.js';
 import { placeOverCanvas, positionHost } from '../util/element.js';
 import WebRTCVideoTransport from '../transport/webrtc_video.js';
 import WebRTCImageTransport from '../transport/webrtc_image.js';
-import WebRTCSignaling, { WEBRTC_SESSION_SCREEN, WEBRTC_IMAGE_SCREEN, WebRTCSignalKind, writeWebRTCFrame } from '../transport/webrtc_signaling.js';
+import WebRTCAudioTransport from '../transport/webrtc_audio.js';
+import WebRTCSignaling, {
+    WEBRTC_SESSION_SCREEN, WEBRTC_IMAGE_SCREEN, WEBRTC_AUDIO_SCREEN,
+    WEBRTC_AUDIO_WANT_OUTPUT, WEBRTC_AUDIO_WANT_MICROPHONE,
+    WebRTCSignalKind, writeWebRTCFrame,
+} from '../transport/webrtc_signaling.js';
 
 const WEBRTC_RECOVERABLE_FALLBACKS = new Set([
     'ice-timeout', 'offer-timeout', 'connect-timeout', 'handshake-timeout',
@@ -23,6 +28,14 @@ const WEBRTC_RECOVERABLE_FALLBACKS = new Set([
 const IMAGE_CHANNEL_MAX_FAILURES = 3;
 const IMAGE_CHANNEL_OFFER_TIMEOUT_MS = 10000;
 const IMAGE_CHANNEL_REFRESH_COOLDOWN_MS = 500;
+
+const AUDIO_MAX_RETRIES = 3;
+const AUDIO_RETRY_MS = 5000;
+// Server refusals that a retry cannot change.
+const AUDIO_FINAL_REASONS = new Set([
+    'server-audio-disabled', 'server-audio-unavailable', 'server-access-revoked',
+    'no-rtcpeerconnection',
+]);
 
 export default class WebRTCController {
     constructor(rfb) {
@@ -45,6 +58,120 @@ export default class WebRTCController {
 
         this._webrtcLayer = null;
         this._webrtcLayerObserver = null;
+
+        // Audio peer connection (FOUND-131).
+        this._audio = null;
+        this._audioRetries = 0;
+        this._audioRetryTimer = null;
+        this._audioState = { open: false, microphoneAvailable: false,
+                             microphone: 'off', playbackBlocked: false };
+    }
+
+    // ---- Audio ---------------------------------------------------------
+
+    get audioState() { return { ...this._audioState }; }
+
+    _setAudioState(changes) {
+        Object.assign(this._audioState, changes);
+        this._rfb.dispatchEvent(new CustomEvent('audiostate', { detail: this.audioState }));
+    }
+
+    _startAudio(reason) {
+        if (!this._rfb._isPrimaryDisplay || !this._rfb.isConnected) return;
+        if (typeof RTCPeerConnection === 'undefined') return;
+        if (this._audio || this._audioRetryTimer) return;
+        Log.Info('Requesting audio (reason=' + reason + ')');
+        const signaling = new WebRTCSignaling(WEBRTC_AUDIO_SCREEN,
+            (k, sid, p) => this._sendWebRTCFrame(k, sid, p));
+        const audio = new WebRTCAudioTransport(signaling, this._webrtcIceConfig, {
+            onOpen: () => {
+                this._audioRetries = 0;
+                this._setAudioState({ open: true });
+            },
+            onFail: (why) => this._onAudioFail(audio, why),
+            onMicrophoneAvailable: (available) =>
+                this._setAudioState({ microphoneAvailable: available }),
+            onStatus: (text) => {
+                const m = /^mic:(\w+)$/.exec(text || '');
+                if (m) this._setAudioState({ microphone: m[1] });
+            },
+            onPlaybackBlocked: (blocked) => this._setAudioState({ playbackBlocked: blocked }),
+        });
+        this._audio = audio;
+        try {
+            // Ask for the microphone direction too: the server offers it only
+            // when its policy allows, and nothing is sent until the user
+            // switches the microphone on.
+            this._sendWebRTCFrame(WebRTCSignalKind.AudioRequest, WEBRTC_AUDIO_SCREEN,
+                new Uint8Array([WEBRTC_AUDIO_WANT_OUTPUT | WEBRTC_AUDIO_WANT_MICROPHONE]));
+        } catch (e) {
+            Log.Error('Audio request failed: ' + e);
+            audio.stop();
+            this._audio = null;
+        }
+    }
+
+    _stopAudio(notifyServer) {
+        if (this._audioRetryTimer) {
+            clearTimeout(this._audioRetryTimer);
+            this._audioRetryTimer = null;
+        }
+        if (!this._audio) return;
+        const audio = this._audio;
+        this._audio = null;
+        audio.stop();
+        if (notifyServer && this._rfb.isConnected) {
+            try {
+                this._sendWebRTCFrame(WebRTCSignalKind.Fallback, WEBRTC_AUDIO_SCREEN, 'client-stop');
+            } catch (e) {
+                Log.Warn('Audio stop notice failed: ' + e);
+            }
+        }
+        this._setAudioState({ open: false, microphoneAvailable: false, microphone: 'off',
+                              playbackBlocked: false });
+    }
+
+    _onAudioFail(audio, reason) {
+        if (audio !== this._audio) return;
+        this._audio = null;
+        Log.Warn('Audio connection lost (' + reason + ')');
+        this._setAudioState({ open: false, microphoneAvailable: false, microphone: 'off',
+                              playbackBlocked: false });
+        if (AUDIO_FINAL_REASONS.has(reason) || this._audioRetries >= AUDIO_MAX_RETRIES) return;
+        this._audioRetries++;
+        this._audioRetryTimer = setTimeout(() => {
+            this._audioRetryTimer = null;
+            this._startAudio('retry');
+        }, AUDIO_RETRY_MS);
+    }
+
+    _handleAudioSignal(kind, payload) {
+        if (!this._audio) {
+            if (kind === WebRTCSignalKind.SdpOffer) {
+                try {
+                    this._sendWebRTCFrame(WebRTCSignalKind.Fallback, WEBRTC_AUDIO_SCREEN, 'client-stop');
+                } catch (e) {
+                    Log.Warn('Audio stop notice failed: ' + e);
+                }
+            }
+            return;
+        }
+        if (kind === WebRTCSignalKind.SdpOffer) this._audio.setIceConfig(this._webrtcIceConfig);
+        this._audio.signaling.deliver(kind, payload);
+    }
+
+    // Resolves to whether the microphone track is attached; the server's
+    // answer arrives as an 'audiostate' event (microphone: 'on', 'busy', ...).
+    async setMicrophone(on) {
+        if (!this._audio) return false;
+        if (!on) {
+            this._audio.stopMicrophone();
+            this._setAudioState({ microphone: 'off' });
+            return false;
+        }
+        const ok = await this._audio.startMicrophone();
+        if (!ok) this._setAudioState({ microphone: 'unavailable' });
+        return ok;
     }
 
     _streamModeToWebRTCCodecs(mode) {
@@ -320,6 +447,10 @@ export default class WebRTCController {
     _dispatchWebRTCSignal(kind, screenId, payload) {
         if (screenId === WEBRTC_IMAGE_SCREEN) {
             this._handleImageSignal(kind, payload);
+            return;
+        }
+        if (screenId === WEBRTC_AUDIO_SCREEN) {
+            this._handleAudioSignal(kind, payload);
             return;
         }
         switch (kind) {

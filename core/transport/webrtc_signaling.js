@@ -18,6 +18,11 @@
  *   7: Screen close     (server -> client; per screen — monitor removed)
  *   8: Request offer    (client -> server; per screen)
  *   9: Image request   (client -> server; WEBRTC_IMAGE_SCREEN)
+ *  10: Audio request   (client -> server; WEBRTC_AUDIO_SCREEN; one byte of
+ *                       WEBRTC_AUDIO_WANT_* flags)
+ *  11: Audio status    (server -> client; "mic:on", "mic:off", "mic:busy",
+ *                       "mic:denied" or "mic:unavailable")
+ *  12: Microphone      (client -> server; one byte, 1 on, 0 off)
  *
  * Each instance is bound to one screenId so a per-screen transport's
  * outbound signals carry the right id without the transport having to
@@ -33,6 +38,9 @@ import { messages } from '../messages.js';
 
 export const WEBRTC_SESSION_SCREEN = 0xFF;
 export const WEBRTC_IMAGE_SCREEN = 0xFE;
+export const WEBRTC_AUDIO_SCREEN = 0xFD;
+export const WEBRTC_AUDIO_WANT_OUTPUT = 0x01;
+export const WEBRTC_AUDIO_WANT_MICROPHONE = 0x02;
 export const WEBRTC_MAX_SIGNAL_BYTES = 16 * 1024;
 
 export const WebRTCSignalKind = Object.freeze({
@@ -45,6 +53,9 @@ export const WebRTCSignalKind = Object.freeze({
     Close:         7,
     RequestOffer:  8,
     ImageRequest:  9,
+    AudioRequest:  10,
+    AudioStatus:   11,
+    AudioMicrophone: 12,
 });
 
 // Throws on failure, so the caller's fallback path runs. Nothing is dropped silently.

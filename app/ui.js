@@ -217,6 +217,7 @@ const UI = {
         UI.addMachineHandlers();
         UI.addConnectionControlHandlers();
         UI.addClipboardHandlers();
+        UI.addClickHandle('noVNC_microphone_button', UI.toggleMicrophone);
         UI.addSettingsHandlers();
         UI.addDisplaysHandler();
         // UI.addMultiMonitorAddHandler();
@@ -1771,6 +1772,37 @@ const UI = {
             .classList.add("noVNC_selected");
     },
 
+    // Audio (FOUND-131): the button appears when the server offers the
+    // microphone; selected while the server forwards it.
+    audioStateChanged(e) {
+        const state = e.detail;
+        const button = document.getElementById('noVNC_microphone_button');
+        if (!button) return;
+        if (state.microphoneAvailable) {
+            UI.showControlInput('noVNC_microphone_button');
+        } else {
+            UI.hideControlInput('noVNC_microphone_button');
+        }
+        button.classList.toggle('noVNC_selected', state.microphone === 'on');
+        const titles = {
+            on: 'Microphone on',
+            busy: 'Microphone in use by another connection',
+            denied: 'Microphone needs control of the desktop',
+            unavailable: 'Microphone unavailable',
+        };
+        button.title = titles[state.microphone] || 'Microphone';
+        if (state.microphone === 'busy' || state.microphone === 'denied' ||
+            state.microphone === 'unavailable') {
+            Log.Warn(button.title);
+        }
+    },
+
+    toggleMicrophone() {
+        if (!UI.rfb) return;
+        const on = UI.rfb.audioState.microphone !== 'on';
+        UI.rfb.setMicrophone(on);
+    },
+
     closeClipboardPanel() {
         document.getElementById('noVNC_clipboard')
             .classList.remove("noVNC_open");
@@ -2238,6 +2270,7 @@ const UI = {
         UI.rfb.addEventListener("bell", UI.bell);
         UI.rfb.addEventListener("desktopname", UI.updateDesktopName);
         UI.rfb.addEventListener("inputlock", UI.inputLockChanged);
+        UI.rfb.addEventListener("audiostate", UI.audioStateChanged);
         UI.rfb.addEventListener("inputlockerror", UI.inputLockError);
         UI.rfb.addEventListener("gamemodeforced", UI.onGameModeForced);
         UI.rfb.addEventListener("screenregistered", UI.screenRegistered);

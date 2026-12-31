@@ -20,6 +20,7 @@ import handle from './images/handle.svg';
 import handleBackground from './images/handle_bg.svg';
 import kasmLogo from './images/icons/kasm_logo.svg';
 import keyboard from './images/keyboard.svg';
+import microphone from './images/microphone.svg';
 import power from './images/power.svg';
 import settings from './images/settings.svg';
 import tab from './images/tab.svg';
@@ -41,6 +42,7 @@ const controlPanelAssets = {
     gamepad,
     kasmLogo,
     keyboard,
+    microphone,
     power,
     settings,
     tab,

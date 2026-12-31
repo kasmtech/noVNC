@@ -858,6 +858,11 @@ export default class RFB extends EventTargetMixin {
         }
     }
 
+    // Audio (FOUND-131). State changes arrive as 'audiostate' events with
+    // { open, microphoneAvailable, microphone, playbackBlocked }.
+    get audioState() { return this._webrtc.audioState; }
+    setMicrophone(on) { return this._webrtc.setMicrophone(!!on); }
+
     get qualityPreset() { return this._qualityPreset; }
     set qualityPreset(value) {
         if (value !== this._qualityPreset) {
@@ -1486,7 +1491,10 @@ export default class RFB extends EventTargetMixin {
 
         this._resendClipboardNextUserDrivenEvent = true;
 
-        setTimeout(function() { this._webrtc._applyWebRTCMediaState('connect') }.bind(this), 3000);
+        setTimeout(function() {
+            this._webrtc._applyWebRTCMediaState('connect');
+            this._webrtc._startAudio('connect');
+        }.bind(this), 3000);
 
         Log.Debug("<< RFB.connect");
     }
@@ -1525,6 +1533,7 @@ export default class RFB extends EventTargetMixin {
         this._keyboard.ungrab();
         this._gestures.detach();
         this._webrtc._stopImageChannel(false);
+        this._webrtc._stopAudio(false);
         this._webrtc._teardownAllWebRTCScreens();
         if (this._isPrimaryDisplay) {
             this._sock.close();
